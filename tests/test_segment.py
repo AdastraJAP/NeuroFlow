@@ -140,7 +140,8 @@ def test_rep_columns_match_7willA_contract():
     sys.path.insert(0, FX)
     from make_mock_reps import REP_COLUMNS as C_COLUMNS
     from neuroflow.segmentation.segment import REP_COLUMNS
-    ours = [c for c in REP_COLUMNS if c != "angle_col"]      # angle_col: proposed in PR #3
+    # 7willA's mock is still schema v1: leave out the v2 additions (issue #14)
+    ours = [c for c in REP_COLUMNS if c not in ("angle_col", "block_role")]
     assert set(ours) <= set(C_COLUMNS)
     assert ours == [c for c in C_COLUMNS if c in ours]        # same relative order
 
@@ -148,9 +149,50 @@ def test_rep_columns_match_7willA_contract():
 def test_reps_carry_block_side_and_version():
     frames, _, rest, rom = _load("normal")
     reps = segment_reps(frames, rom, rest)
-    assert (reps["schema_version"] == 1).all()
+    assert (reps["schema_version"] == 2).all()
     assert (reps["block_id"] == "normal").all() and (reps["side"] == "right").all()
     assert reps["rep_id"].str.startswith("mock01_s1_normal_").all()
+
+
+# ---- reps schema v2: block_role (issue #14) ----
+
+def test_block_role_copied_from_frames():
+    frames, _, rest, rom = _load("normal")
+    for role in ("calib", "practice", "test"):
+        reps = segment_reps(frames.assign(block_role=role), rom, rest)
+        assert len(reps) > 0 and (reps["block_role"] == role).all()
+    assert (segment_fixed(frames.assign(block_role="test"))["block_role"] == "test").all()
+
+
+def test_v1_frames_without_block_role_give_missing_role(tmp_path):
+    frames, _, rest, rom = _load("normal")
+    assert "block_role" not in frames.columns              # the mocks are frames v1
+    reps = segment_reps(frames, rom, rest)
+    assert list(reps.columns) == REP_COLUMNS
+    assert len(reps) > 0 and reps["block_role"].isna().all()   # unknown, never guessed
+    path = tmp_path / "reps.parquet"
+    reps.to_parquet(path)
+    assert pd.read_parquet(path)["block_role"].isna().all()
+
+
+@pytest.mark.parametrize("bad", ["calibration", "Calib", "", None])
+def test_invalid_block_role_rejected(bad):
+    frames, _, rest, rom = _load("normal")
+    with pytest.raises(ValueError, match="block_role must be one of"):
+        segment_reps(frames.assign(block_role=bad), rom, rest)
+
+
+def test_mixed_block_roles_in_one_block_rejected():
+    frames, _, rest, rom = _load("normal")
+    roles = np.where(np.arange(len(frames)) < len(frames) // 2, "calib", "test")
+    with pytest.raises(ValueError, match="one block_role"):
+        segment_reps(frames.assign(block_role=roles), rom, rest)
+
+
+def test_null_session_id_is_kept():
+    frames, _, rest, rom = _load("normal")
+    reps = segment_reps(frames.assign(session_id=None, block_role="calib"), rom, rest)
+    assert len(reps) > 0 and reps["session_id"].isna().all()
 
 
 # ---- zero reps keep their angle (Adastra, PR #3 review) ----

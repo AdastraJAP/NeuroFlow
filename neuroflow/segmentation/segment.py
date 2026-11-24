@@ -305,17 +305,39 @@ def boundaries(theta_s, t_ms, reps, method="pct_range", frac=BOUNDARY_FRAC, t_lo
     return out
 
 
-REPS_SCHEMA_VERSION = 1
-# Same names and order as 7willA's reps contract (fixtures/make_mock_reps.py), plus
-# angle_col (which elevation angle was segmented; proposed in PR #3).
+REPS_SCHEMA_VERSION = 2
+# Same names and order as 7willA's reps contract (fixtures/make_mock_reps.py, v1), plus
+# the schema v2 additions (issue #14):
+#   block_role  the block's role, copied from frames.parquet: calib | practice | test
+#               (missing when the frames don't carry it, e.g. schema v1; never guessed)
+#   angle_col   which elevation angle was segmented (proposed in PR #3)
+# session_id may be null (G1's complete_07-09 have no session ID). The feature columns
+# rep_features() adds are listed in features.FEATURE_COLUMNS.
 REP_COLUMNS = ["schema_version", "rep_id", "subject_id", "session_id", "block_id",
-               "condition", "level", "side", "seg_method", "angle_col",
+               "block_role", "condition", "level", "side", "seg_method", "angle_col",
                "t_start_ms", "t_peak_ms", "t_end_ms", "duration_s"]
+BLOCK_ROLES = ("calib", "practice", "test")
+
+
+def block_role(frames):
+    """The block's role from the frames' block_role column, or None if the frames
+    don't have one (schema v1 frames). If the column is there, every frame must
+    hold the same one of BLOCK_ROLES; anything else raises instead of being guessed."""
+    if "block_role" not in frames.columns:
+        return None
+    roles = frames["block_role"].unique()
+    bad = [r for r in roles if r not in BLOCK_ROLES]
+    if bad:
+        raise ValueError(f"block_role must be one of {BLOCK_ROLES}, got {bad}")
+    if len(roles) != 1:
+        raise ValueError(f"one block must have one block_role, got {sorted(roles)}")
+    return str(roles[0])
 
 
 def _rep_table(frames, reps, seg_method, angle_col=ANGLE_COL):
     """Build the reps.parquet timing columns from (t_start, t_peak, t_end) tuples."""
     first = frames.iloc[0]
+    role = block_role(frames)
     rows = []
     for n, (t_s, t_p, t_e) in enumerate(reps):
         rows.append({
@@ -324,6 +346,7 @@ def _rep_table(frames, reps, seg_method, angle_col=ANGLE_COL):
             "subject_id": first["subject_id"],
             "session_id": first["session_id"],
             "block_id": first["block_id"],
+            "block_role": role,
             "condition": first["condition"],
             "level": first["level"],
             "side": first.get("side", np.nan),      # working arm, from frames.parquet

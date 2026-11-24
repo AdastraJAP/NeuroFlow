@@ -21,7 +21,14 @@ before rep_features() combines them into reps.parquet columns.
                         rest-corrected only, no correction for arm elevation
                         (exploratory, #6/#14; see rest_corrected_tilt for the
                         resting window). A different definition gets a new
-                        column name, never this one (PR #15 review).
+                        column name, never this one (PR #15 review). Part of
+                        reps schema v2; float, NaN when the frames have no
+                        shoulder_tilt_deg, the resting tilt has too few valid
+                        frames, or fewer than half the rep's frames are valid.
+
+Missing values are NaN, never 0. The columns added to the reps table are
+FEATURE_COLUMNS, in that order (duration_s is already a segmenter column and is
+recomputed here).
 
 Choices made here (not literature values): ROM as excursion from rest, the ratio
 form of the personal centring, SPARC on the whole rep (raise + lower) using the
@@ -43,6 +50,11 @@ import numpy as np
 import pandas as pd
 
 from neuroflow.segmentation.segment import angle_signal, reps_angle_col, smooth
+
+# Feature columns rep_features() adds after segment.REP_COLUMNS (reps schema v2).
+FEATURE_COLUMNS = ["time_to_peak_ratio", "rom_peak_deg", "rom_rel_personal", "sparc",
+                   "max_trunk_lean_deg", "min_elbow_deg", "max_hike_ratio",
+                   "max_shoulder_tilt_deg"]
 
 SPARC_PADLEVEL = 4
 SPARC_FC_HZ = 10.0

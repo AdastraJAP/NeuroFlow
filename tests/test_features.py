@@ -343,3 +343,24 @@ def test_rep_features_tilt_column():
     v = rep_features(f, reps, rest, rom)["max_shoulder_tilt_deg"]
     assert v.notna().all()
     assert v.to_numpy() == pytest.approx(5.0, abs=0.3)  # offset removed, shrug kept
+
+
+# ---- reps schema v2 output (issue #14) ----
+
+def test_rep_features_v2_columns_and_tilt_nan():
+    from neuroflow.segmentation.features import FEATURE_COLUMNS
+    from neuroflow.segmentation.segment import REP_COLUMNS
+    frames = pd.read_parquet(os.path.join(FX, "mock_frames_normal.parquet"))
+    rest, rom = CALIB[frames["subject_id"].iloc[0]]
+    out = rep_features(frames, segment_reps(frames, rom, rest), rest, rom)
+    assert list(out.columns) == REP_COLUMNS + FEATURE_COLUMNS
+    assert (out["schema_version"] == 2).all()
+    assert out["max_shoulder_tilt_deg"].dtype == float
+    assert out["max_shoulder_tilt_deg"].isna().all()           # no tilt data: NaN, not 0
+    # tilt column present but all NaN (tracking lost): still NaN, never 0
+    f = frames.assign(shoulder_tilt_deg=np.nan)
+    assert rep_features(f, segment_reps(f, rom, rest), rest, rom)["max_shoulder_tilt_deg"].isna().all()
+    # tilt present but too few valid frames in each rep (< 50 %): NaN
+    f["shoulder_tilt_deg"] = np.where((np.arange(len(f)) % 3) == 0, 3.0, np.nan)
+    v = rep_features(f, segment_reps(f, rom, rest), rest, rom)["max_shoulder_tilt_deg"]
+    assert v.isna().all()
