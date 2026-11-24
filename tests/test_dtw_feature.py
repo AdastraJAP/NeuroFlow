@@ -137,3 +137,11 @@ def test_missing_or_invalid_angle_provenance_is_refused(break_it):
         curves = curves.assign(angle_col="theta_xyz")
     with pytest.raises(ValueError):
         add_dtw_dist(target, curves, train)
+
+
+def test_7willA_aliases():
+    from neuroflow.segmentation.dtw_feature import build_template, dtw_to_template
+    assert build_template is fit_template and dtw_to_template is dtw_dist
+    reps, curves = _toy()
+    tpl = build_template(curves, reps, method="mean")
+    pd.testing.assert_series_equal(dtw_to_template(curves, tpl), dtw_dist(curves, tpl))

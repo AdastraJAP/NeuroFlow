@@ -132,6 +132,11 @@ def dtw_dist(curves, template, band_frac=BAND_FRAC):
     return pd.Series(d, index=curves.index, name="dtw_dist", dtype=float)
 
 
+# 7willA's names from issue #14, same functions.
+build_template = fit_template
+dtw_to_template = dtw_dist
+
+
 def add_dtw_dist(reps, curves, train_reps, method="dba", band_frac=BAND_FRAC):
     """
     Return a copy of reps with a dtw_dist column, using a template fitted on the
