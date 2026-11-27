@@ -9,7 +9,10 @@ references travel in a small JSON manifest instead:
      "rest_ref": ..., "rom_ref": ...,            exact values from calibrate()
      "subject_id": "P001", "session_id": "...",  whose calibration it is
      "source": "...", "source_blocks": [...],    what was calibrated on
-     "source_files": [{"name": ..., "sha256": ...}], "method": "segment.calibrate"}
+     "source_files": [{"name": ..., "sha256": ...}], "method": "segment.calibrate",
+     "tilt_slope": ...}                           optional: features.tilt_slope(), deg of
+                                                  shoulder tilt per deg of elevation
+                                                  (null if the block has no tilt data)
 
 check_manifest(m, frames, angle_col) is the only way B8 gets the numbers. It
 raises when:
@@ -36,7 +39,7 @@ import os
 import numpy as np
 import pandas as pd
 
-from neuroflow.segmentation.features import TILT_COL, rep_features
+from neuroflow.segmentation.features import TILT_COL, rep_features, tilt_slope
 from neuroflow.segmentation.segment import ANGLE_COLS, calibrate, segment_reps
 
 MANIFEST_VERSION = 1
@@ -65,10 +68,10 @@ def read_sidecar(path, angle_col="theta_v_deg"):
 
 def practice_frames(paths, angle_col="theta_v_deg"):
     """Adastra's V4 practice sidecars joined into one calibration block
-    (t_capture_ms and the angle), with GAP_MS between clips."""
+    (t_capture_ms, the angle and shoulder_tilt_deg), with GAP_MS between clips."""
     parts, off = [], 0.0
     for p in paths:
-        f = read_sidecar(p, angle_col)[["t_capture_ms", angle_col]]
+        f = read_sidecar(p, angle_col)
         f["t_capture_ms"] += off
         parts.append(f)
         off = f["t_capture_ms"].max() + GAP_MS
@@ -106,10 +109,13 @@ def calib_reps(m, folder, **meta):
     segmented and featurised with the manifest's own rest_ref / rom_ref and angle.
     Returns (reps, blocks); blocks are the frames, e.g. for rep_curves. A rep whose
     end is outside the clip keeps NaN t_end_ms / duration_s, as everywhere else.
+    Tilt uses the manifest's tilt_slope (missing -> max_shoulder_tilt_deg NaN).
     """
     rest, rom, angle = float(m["rest_ref"]), float(m["rom_ref"]), m["angle_col"]
     blocks = calib_blocks(m, folder, **meta)
-    reps = [rep_features(f, segment_reps(f, rom, rest, angle_col=angle), rest, rom)
+    slope = m.get("tilt_slope")
+    reps = [rep_features(f, segment_reps(f, rom, rest, angle_col=angle), rest, rom,
+                         tilt_slope=slope)
             for f in blocks]
     return pd.concat(reps, ignore_index=True), blocks
 
@@ -119,6 +125,7 @@ def make_manifest(frames, angle_col, subject_id, session_id, source, source_bloc
     """Run calibrate() on a calibration block and record where the numbers came from.
     session_id None = the source has no session ID (recorded as null, never guessed)."""
     rest, rom = calibrate(frames, angle_col=angle_col)
+    slope = tilt_slope(frames, angle_col)
     return {
         "manifest_version": MANIFEST_VERSION,
         "angle_col": angle_col,
@@ -130,6 +137,7 @@ def make_manifest(frames, angle_col, subject_id, session_id, source, source_bloc
         "source_blocks": [str(b) for b in source_blocks],
         "source_files": [{"name": os.path.basename(f), "sha256": _sha256(f)} for f in source_files],
         "method": "segment.calibrate",
+        "tilt_slope": None if np.isnan(slope) else slope,
         "notes": notes,
     }
 

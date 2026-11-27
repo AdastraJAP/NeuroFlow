@@ -132,6 +132,7 @@ def test_calib_reps_carry_role_and_manifest_references(frames, tmp_path):
     assert reps["rep_id"].is_unique and reps["rep_id"].str.startswith("P001_NA_").all()
     assert reps["duration_s"].notna().any()
     assert reps["max_shoulder_tilt_deg"].notna().any()     # sidecars carry the tilt
+    assert reps["max_shoulder_tilt_excess_deg"].notna().any()   # manifest has a tilt_slope
 
 
 def test_calib_reps_refuse_a_changed_sidecar(frames, tmp_path):

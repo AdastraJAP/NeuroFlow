@@ -17,14 +17,22 @@ before rep_features() combines them into reps.parquet columns.
                         depends on how A4 signs lean)
     min_elbow_deg       min elbow_deg; 180 = straight arm, lower = more bent
     max_hike_ratio      max hike_ratio (exploratory; weak evidence)
-    max_shoulder_tilt_deg  max(|wrap(shoulder_tilt_deg - resting tilt)|) over the rep:
-                        rest-corrected only, no correction for arm elevation
-                        (exploratory, #6/#14; see rest_corrected_tilt for the
-                        resting window). A different definition gets a new
-                        column name, never this one (PR #15 review). Part of
-                        reps schema v2; float, NaN when the frames have no
-                        shoulder_tilt_deg, the resting tilt has too few valid
-                        frames, or fewer than half the rep's frames are valid.
+    max_shoulder_tilt_deg  max(|wrap(tilt - resting tilt)|) over the rep: rest-corrected
+                        only, no correction for arm elevation (exploratory,
+                        #6/#14; see rest_corrected_tilt for the resting window).
+                        A different definition gets a new column name, never
+                        this one (PR #15 review).
+    max_shoulder_tilt_excess_deg  max |excess tilt| over the rep (exploratory, #14):
+                        tilt change from rest MINUS the part a normal raise
+                        explains, tilt_slope x elevation change from rest.
+                        tilt_slope comes from the user's calibration
+                        (tilt_slope()); NaN without one. On real G1 clips the
+                        tilt follows the elevation, so max_shoulder_tilt_deg
+                        mostly measures how high the arm went; this one doesn't.
+    Both: tilt from the frames' shoulder_tilt_deg, else from the shoulder
+    landmarks (tilt_from_landmarks). Part of reps schema v2; float, NaN when there
+    is no tilt, too few valid resting frames, or fewer than half the rep's frames
+    valid.
 
 Missing values are NaN, never 0. The columns added to the reps table are
 FEATURE_COLUMNS, in that order (duration_s is already a segmenter column and is
@@ -54,7 +62,7 @@ from neuroflow.segmentation.segment import angle_signal, reps_angle_col, smooth
 # Feature columns rep_features() adds after segment.REP_COLUMNS (reps schema v2).
 FEATURE_COLUMNS = ["time_to_peak_ratio", "rom_peak_deg", "rom_rel_personal", "sparc",
                    "max_trunk_lean_deg", "min_elbow_deg", "max_hike_ratio",
-                   "max_shoulder_tilt_deg"]
+                   "max_shoulder_tilt_deg", "max_shoulder_tilt_excess_deg"]
 
 SPARC_PADLEVEL = 4
 SPARC_FC_HZ = 10.0
@@ -191,6 +199,18 @@ COMPENSATION = [
 #   at rest), cut at the previous rep's end; resting tilt = median of its valid
 #   frames, needs at least TILT_REST_MIN_FRAMES = 8 (as V4's tilt_change baseline).
 #   Our choice, not a literature value.
+# Elevation correction (2026-11-27): on all 6 real G1 clips the tilt follows the arm
+# elevation almost linearly (r 0.93-0.99, 0.12-0.16 deg of tilt per deg of
+# elevation), on normal reps too: ~12 deg at the top of every rep. Raw tilt change
+# was therefore a proxy for peak elevation (a capped rep looked "better"). Whether
+# the shoulder really rises (scapular rotation) or the 2D shoulder landmark drifts
+# with the arm, a normal raise explains that part. max_shoulder_tilt_deg keeps the
+# rest-corrected definition (PR #15); the corrected value is its own column,
+# max_shoulder_tilt_excess_deg (agreed with Adastra in the PR #15 review):
+#   excess = (tilt - resting tilt) - tilt_slope x (elevation - resting elevation)
+# tilt_slope = least-squares slope of tilt on elevation over the user's calibration
+# block (tilt_slope()); needs TILT_SLOPE_MIN_FRAMES valid frames spanning at least
+# TILT_SLOPE_MIN_SPAN_DEG of elevation. Without a slope the excess column is NaN.
 #   Deviation wrapped to [-90, 90) (as V4), then max |deviation| over the rep with
 #   the same 50 % valid-frame rule as the other compensation features.
 TILT_COL = "shoulder_tilt_deg"
@@ -217,25 +237,94 @@ def resting_tilt(t_ms, tilt, t_start_ms, t_prev_end_ms=np.nan):
     return float(np.median(win)) if len(win) >= TILT_REST_MIN_FRAMES else np.nan
 
 
-def rest_corrected_tilt(t_ms, tilt, tilt_s, t_start_ms, t_end_ms, t_prev_end_ms=np.nan):
-    """max(|wrap(tilt_s - resting tilt)|) over one rep, rest-corrected only (no
-    elevation correction); NaN like the other B7 features."""
+def rest_corrected_tilt(t_ms, tilt, tilt_s, t_start_ms, t_end_ms, t_prev_end_ms=np.nan,
+                        theta=None, theta_s=None, slope=0.0):
+    """
+    max |wrap(tilt_s - resting tilt) - slope x (theta_s - resting theta)| over one
+    rep, both resting values from the same window (resting_tilt); NaN like the
+    other B7 features.
+    slope = 0 (default) -> max_shoulder_tilt_deg, rest-corrected only;
+    slope = the user's tilt_slope -> max_shoulder_tilt_excess_deg; NaN slope -> NaN.
+    """
+    if slope is None or np.isnan(slope):
+        return np.nan
     base = resting_tilt(t_ms, tilt, t_start_ms, t_prev_end_ms)
     if np.isnan(base):
         return np.nan
-    dev = np.abs(wrap_deg(np.asarray(tilt_s, dtype=float) - base))
-    return rep_window_extreme(t_ms, dev, t_start_ms, t_end_ms, "max", COMP_MIN_VALID_FRAC)
+    dev = wrap_deg(np.asarray(tilt_s, dtype=float) - base)
+    if slope != 0.0 and theta is not None:
+        base_theta = resting_tilt(t_ms, theta, t_start_ms, t_prev_end_ms)   # same window
+        if np.isnan(base_theta):
+            return np.nan
+        dev = dev - slope * (np.asarray(theta_s, dtype=float) - base_theta)
+    return rep_window_extreme(t_ms, np.abs(dev), t_start_ms, t_end_ms, "max",
+                              COMP_MIN_VALID_FRAC)
+
+
+# Shoulder landmarks for frames without a shoulder_tilt_deg column (G1's frames v1):
+# the same formula as V4 (geometry.shoulder_line_tilt on pixel coordinates), with
+# both shoulders needing visibility >= V4's default min_visibility.
+LEFT_SHOULDER, RIGHT_SHOULDER = "lm11", "lm12"
+TILT_MIN_VIS = 0.5
+TILT_MIN_PX = 2.0          # V4: shoulders closer than 2 px give no tilt
+TILT_SLOPE_MIN_FRAMES = 20
+TILT_SLOPE_MIN_SPAN_DEG = 30.0
+
+
+def tilt_from_landmarks(frames):
+    """Per-frame shoulder-line tilt from the lm11 / lm12 pixel columns, positive =
+    right shoulder higher; NaN where a shoulder is unreliable. None if the columns
+    are missing."""
+    cols = [f"{s}_{k}" for s in (LEFT_SHOULDER, RIGHT_SHOULDER) for k in ("x_px", "y_px", "vis")]
+    if any(c not in frames.columns for c in cols):
+        return None
+    g = {c: frames[c].to_numpy(dtype=float) for c in cols}
+    dx = g[f"{LEFT_SHOULDER}_x_px"] - g[f"{RIGHT_SHOULDER}_x_px"]
+    dy = g[f"{LEFT_SHOULDER}_y_px"] - g[f"{RIGHT_SHOULDER}_y_px"]
+    with np.errstate(invalid="ignore"):
+        tilt = wrap_deg(np.degrees(np.arctan2(dy, dx)))
+        bad = ((g[f"{LEFT_SHOULDER}_vis"] < TILT_MIN_VIS) | (g[f"{RIGHT_SHOULDER}_vis"] < TILT_MIN_VIS)
+               | (np.hypot(dx, dy) < TILT_MIN_PX))
+    tilt[bad | np.isnan(dx) | np.isnan(dy)] = np.nan
+    return tilt
+
+
+def tilt_signal(frames):
+    """Per-frame tilt: the shoulder_tilt_deg column if there, else from the shoulder
+    landmarks, else None (no tilt data)."""
+    if TILT_COL in frames.columns:
+        return frames[TILT_COL].to_numpy(dtype=float)
+    return tilt_from_landmarks(frames)
+
+
+def tilt_slope(frames, angle_col):
+    """
+    Degrees of tilt per degree of elevation on a calibration block: least-squares
+    slope over the frames where both are valid. NaN without tilt data, with fewer
+    than TILT_SLOPE_MIN_FRAMES such frames, or if they span less than
+    TILT_SLOPE_MIN_SPAN_DEG of elevation (no raise to learn the link from).
+    """
+    tilt = tilt_signal(frames)
+    if tilt is None or angle_col not in frames.columns:
+        return np.nan
+    theta = frames[angle_col].to_numpy(dtype=float)
+    ok = ~(np.isnan(tilt) | np.isnan(theta))
+    if ok.sum() < TILT_SLOPE_MIN_FRAMES or np.ptp(theta[ok]) < TILT_SLOPE_MIN_SPAN_DEG:
+        return np.nan
+    return float(np.polyfit(theta[ok], tilt[ok], 1)[0])
 
 
 # ---- integration ----
 
-def rep_features(frames, reps, rest_ref, rom_ref, angle_col=None):
+def rep_features(frames, reps, rest_ref, rom_ref, angle_col=None, tilt_slope=None):
     """
     Add the B6 feature columns to a reps table (from segment_reps / segment_fixed).
     rest_ref, rom_ref: the user's calibration (segment.calibrate on their own
     calibration block, never the block being scored).
     angle_col: defaults to the angle the reps were segmented on (their angle_col
     column); passing a different one raises.
+    tilt_slope: the user's tilt_slope() from the same calibration, for
+    max_shoulder_tilt_excess_deg (None or NaN -> that column is NaN).
     """
     frames, t, theta = angle_signal(frames, reps_angle_col(reps, angle_col))
     theta_s = smooth(t, theta)
@@ -266,17 +355,22 @@ def rep_features(frames, reps, rest_ref, rom_ref, angle_col=None):
                                         COMP_MIN_VALID_FRAC)
                      for _, r in out.iterrows()]
 
-    # shoulder-line tilt, rest-corrected per rep (frames without the column -> NaN)
-    if TILT_COL not in frames.columns:
+    # shoulder-line tilt per rep: rest-corrected, and rest- and elevation-corrected
+    # (no tilt -> both NaN; no tilt_slope -> the excess column NaN)
+    tilt = tilt_signal(frames)
+    slope = np.nan if tilt_slope is None else float(tilt_slope)
+    if tilt is None:
         out["max_shoulder_tilt_deg"] = np.nan
+        out["max_shoulder_tilt_excess_deg"] = np.nan
     else:
-        tilt = frames[TILT_COL].to_numpy(dtype=float)
         tilt_s = smooth(t, tilt)
         tilt_s[np.isnan(tilt)] = np.nan
         prev_end = np.r_[np.nan, out["t_end_ms"].to_numpy(dtype=float)[:-1]]
-        out["max_shoulder_tilt_deg"] = [
-            rest_corrected_tilt(t, tilt, tilt_s, r["t_start_ms"], r["t_end_ms"], pe)
-            for (_, r), pe in zip(out.iterrows(), prev_end)]
+        for name, k in (("max_shoulder_tilt_deg", 0.0), ("max_shoulder_tilt_excess_deg", slope)):
+            out[name] = [
+                rest_corrected_tilt(t, tilt, tilt_s, r["t_start_ms"], r["t_end_ms"], pe,
+                                    theta, theta_s, k)
+                for (_, r), pe in zip(out.iterrows(), prev_end)]
     return out
 
 

@@ -340,9 +340,80 @@ def test_rep_features_tilt_column():
         inside = (t >= r["t_start_ms"]) & (t <= r["t_end_ms"])
         tilt[inside] += 5.0 * np.sin(np.pi * (t[inside] - r["t_start_ms"]) / (r["t_end_ms"] - r["t_start_ms"]))
     f["shoulder_tilt_deg"] = tilt
-    v = rep_features(f, reps, rest, rom)["max_shoulder_tilt_deg"]
+    out = rep_features(f, reps, rest, rom)                        # no calibration tilt_slope
+    assert out["max_shoulder_tilt_excess_deg"].isna().all()       # excess needs the slope
+    v = out["max_shoulder_tilt_deg"]                              # rest-corrected doesn't
     assert v.notna().all()
     assert v.to_numpy() == pytest.approx(5.0, abs=0.3)  # offset removed, shrug kept
+
+
+# ---- elevation-corrected tilt (real G1: tilt follows elevation, ~0.15 deg/deg) ----
+
+def _coupled(slope=0.15, shrug=0.0):
+    """Mock normal frames whose tilt follows the elevation like the real G1 clips,
+    plus an optional shrug (extra tilt) in the middle of every rep."""
+    frames = pd.read_parquet(os.path.join(FX, "mock_frames_normal.parquet"))
+    rest, rom = CALIB[frames["subject_id"].iloc[0]]
+    f = frames.sort_values("t_capture_ms").copy()
+    theta = f["theta_v_deg"].to_numpy()
+    f["shoulder_tilt_deg"] = 2.0 + slope * (theta - rest)
+    reps = segment_reps(f, rom, rest, angle_col="theta_v_deg")
+    if shrug:
+        t = f["t_capture_ms"].to_numpy()
+        extra = np.zeros(len(f))
+        for _, r in reps.iterrows():
+            inside = (t >= r["t_start_ms"]) & (t <= r["t_end_ms"])
+            extra[inside] = shrug * np.sin(np.pi * (t[inside] - r["t_start_ms"]) / (r["t_end_ms"] - r["t_start_ms"]))
+        f["shoulder_tilt_deg"] += extra
+    return f, reps, rest, rom
+
+
+def test_tilt_slope_recovers_the_link_from_a_calibration_block():
+    from neuroflow.segmentation.features import tilt_slope
+    f, _, _, _ = _coupled(slope=0.15)
+    assert tilt_slope(f, "theta_v_deg") == pytest.approx(0.15, abs=1e-6)
+    still = f[f["theta_v_deg"] < f["theta_v_deg"].min() + 10]        # no raise: span < 30 deg
+    assert np.isnan(tilt_slope(still, "theta_v_deg"))
+    assert np.isnan(tilt_slope(f.drop(columns=["shoulder_tilt_deg"]), "theta_v_deg"))
+
+
+def test_normal_raise_gives_no_excess_tilt_but_a_shrug_does():
+    f, reps, rest, rom = _coupled(slope=0.15)
+    out = rep_features(f, reps, rest, rom, tilt_slope=0.15)
+    assert (out["max_shoulder_tilt_deg"] > 10).all()          # rest-corrected: ~0.15 x 80 = 12
+    assert (out["max_shoulder_tilt_excess_deg"] < 1.0).all()  # explained by the raise
+    f2, reps2, _, _ = _coupled(slope=0.15, shrug=5.0)
+    v2 = rep_features(f2, reps2, rest, rom, tilt_slope=0.15)["max_shoulder_tilt_excess_deg"]
+    assert v2.to_numpy() == pytest.approx(5.0, abs=1.0)
+
+
+def test_capped_rep_no_longer_looks_better_than_normal():
+    # rest-corrected tilt grows with peak elevation, so a capped rep has LESS of it than
+    # a normal one; the excess column removes that
+    from neuroflow.segmentation.features import tilt_slope
+    out = {}
+    for name in ("normal", "capped"):
+        fr = pd.read_parquet(os.path.join(FX, f"mock_frames_{name}.parquet")).sort_values("t_capture_ms")
+        rest, rom = CALIB[fr["subject_id"].iloc[0]]
+        fr = fr.assign(shoulder_tilt_deg=2.0 + 0.15 * (fr["theta_v_deg"] - rest))
+        reps = segment_reps(fr, rom, rest, angle_col="theta_v_deg")
+        o = rep_features(fr, reps, rest, rom, tilt_slope=0.15)
+        out[name] = (o["max_shoulder_tilt_deg"].mean(), o["max_shoulder_tilt_excess_deg"].mean())
+    assert out["capped"][0] < out["normal"][0] - 4      # the old confound
+    assert abs(out["capped"][1] - out["normal"][1]) < 1  # gone after the correction
+
+
+def test_tilt_from_landmarks_matches_v4_formula_and_sign():
+    from neuroflow.segmentation.features import tilt_from_landmarks, tilt_signal
+    f = pd.DataFrame({"lm11_x_px": [700.0, 700.0, 700.0], "lm11_y_px": [400.0, 400.0, 400.0],
+                      "lm12_x_px": [500.0, 500.0, 500.0], "lm12_y_px": [400.0, 380.0, 380.0],
+                      "lm11_vis": [0.9, 0.9, 0.9], "lm12_vis": [0.9, 0.9, 0.3]})
+    tilt = tilt_from_landmarks(f)
+    assert tilt[0] == pytest.approx(0.0)
+    assert tilt[1] == pytest.approx(np.degrees(np.arctan2(20, 200)))   # right shoulder higher: +
+    assert np.isnan(tilt[2])                                           # right shoulder not visible
+    assert tilt_from_landmarks(f.drop(columns=["lm12_vis"])) is None
+    np.testing.assert_array_equal(tilt_signal(f.assign(shoulder_tilt_deg=1.0)), [1.0] * 3)
 
 
 # ---- reps schema v2 output (issue #14) ----
@@ -357,6 +428,7 @@ def test_rep_features_v2_columns_and_tilt_nan():
     assert (out["schema_version"] == 2).all()
     assert out["max_shoulder_tilt_deg"].dtype == float
     assert out["max_shoulder_tilt_deg"].isna().all()           # no tilt data: NaN, not 0
+    assert out["max_shoulder_tilt_excess_deg"].isna().all()
     # tilt column present but all NaN (tracking lost): still NaN, never 0
     f = frames.assign(shoulder_tilt_deg=np.nan)
     assert rep_features(f, segment_reps(f, rom, rest), rest, rom)["max_shoulder_tilt_deg"].isna().all()
