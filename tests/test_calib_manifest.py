@@ -95,3 +95,50 @@ def test_unrecorded_session_is_null_and_warns(manifest, frames, tmp_path):
     assert back["session_id"] is None
     _, _, warnings = check_manifest(back, frames, "theta_v_deg")
     assert len(warnings) == 1 and "not recorded" in warnings[0] and "no session ID" in warnings[0]
+
+
+# ---- calibration reps, block_role "calib" (reps schema v2, issue #14 / PR #16) ----
+
+def _sidecars(tmp_path, frames, blocks=("complete_07", "complete_08")):
+    """Write mock normal frames as V4 practice sidecars, one per block."""
+    paths = []
+    for b in blocks:
+        p = tmp_path / f"{b}.jsonl"
+        rows = [{"timestamp_ms": t, "arm_elevation_deg": th, "shoulder_tilt_deg": 1.0,
+                 "usable": int(np.isfinite(th))}
+                for t, th in zip(frames["t_capture_ms"], frames["theta_v_deg"])]
+        p.write_text("\n".join(json.dumps(r) for r in rows))
+        paths.append(p)
+    return paths
+
+
+def _calib_manifest(paths, session=None):
+    from neuroflow.segmentation.calib_manifest import practice_frames
+    blocks = [os.path.splitext(os.path.basename(p))[0] for p in paths]
+    return make_manifest(practice_frames(paths), "theta_v_deg", "P001", session,
+                         source="practice sidecars", source_blocks=blocks, source_files=paths)
+
+
+def test_calib_reps_carry_role_and_manifest_references(frames, tmp_path):
+    from neuroflow.segmentation.calib_manifest import calib_reps
+    paths = _sidecars(tmp_path, frames)
+    m = _calib_manifest(paths)
+    reps, blocks = calib_reps(m, tmp_path)
+    assert len(blocks) == 2 and len(reps) > 0
+    assert (reps["block_role"] == "calib").all()
+    assert (reps["angle_col"] == "theta_v_deg").all()
+    assert reps["session_id"].isna().all() and reps["side"].isna().all()
+    assert set(reps["block_id"]) == {"complete_07", "complete_08"}
+    assert reps["rep_id"].is_unique and reps["rep_id"].str.startswith("P001_NA_").all()
+    assert reps["duration_s"].notna().any()
+    assert reps["max_shoulder_tilt_deg"].notna().any()     # sidecars carry the tilt
+
+
+def test_calib_reps_refuse_a_changed_sidecar(frames, tmp_path):
+    from neuroflow.segmentation.calib_manifest import calib_reps
+    paths = _sidecars(tmp_path, frames)
+    m = _calib_manifest(paths)
+    with open(paths[0], "a") as f:
+        f.write("\n" + json.dumps({"timestamp_ms": 1e9, "arm_elevation_deg": 10.0, "usable": 1}))
+    with pytest.raises(ValueError, match="sha256"):
+        calib_reps(m, tmp_path)

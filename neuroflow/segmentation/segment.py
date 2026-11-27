@@ -338,11 +338,12 @@ def _rep_table(frames, reps, seg_method, angle_col=ANGLE_COL):
     """Build the reps.parquet timing columns from (t_start, t_peak, t_end) tuples."""
     first = frames.iloc[0]
     role = block_role(frames)
+    session = "NA" if pd.isna(first["session_id"]) else first["session_id"]   # null: no "None" in ids
     rows = []
     for n, (t_s, t_p, t_e) in enumerate(reps):
         rows.append({
             "schema_version": REPS_SCHEMA_VERSION,
-            "rep_id": f"{first['subject_id']}_{first['session_id']}_{first['block_id']}_{n:03d}",
+            "rep_id": f"{first['subject_id']}_{session}_{first['block_id']}_{n:03d}",
             "subject_id": first["subject_id"],
             "session_id": first["session_id"],
             "block_id": first["block_id"],

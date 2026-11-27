@@ -36,7 +36,8 @@ import os
 import numpy as np
 import pandas as pd
 
-from neuroflow.segmentation.segment import ANGLE_COLS, calibrate
+from neuroflow.segmentation.features import TILT_COL, rep_features
+from neuroflow.segmentation.segment import ANGLE_COLS, calibrate, segment_reps
 
 MANIFEST_VERSION = 1
 GAP_MS = 1000.0       # practice clips are joined back to back with 1 s of nothing between
@@ -50,17 +51,67 @@ def _sha256(path):
     return h.hexdigest()
 
 
+def read_sidecar(path, angle_col="theta_v_deg"):
+    """One V4 practice sidecar (one JSON object per frame): t_capture_ms, the
+    elevation angle and shoulder_tilt_deg. Frames marked not usable get NaN."""
+    rows = [json.loads(line) for line in open(path)]
+    ok = [bool(r.get("usable")) for r in rows]
+    return pd.DataFrame({
+        "t_capture_ms": [float(r["timestamp_ms"]) for r in rows],
+        angle_col: [r["arm_elevation_deg"] if u else np.nan for r, u in zip(rows, ok)],
+        TILT_COL: [r.get(TILT_COL, np.nan) if u else np.nan for r, u in zip(rows, ok)],
+    }).astype({angle_col: float, TILT_COL: float})
+
+
 def practice_frames(paths, angle_col="theta_v_deg"):
-    """Adastra's V4 practice sidecars (one JSON object per frame) joined into one
-    calibration block. Frames marked not usable get NaN."""
+    """Adastra's V4 practice sidecars joined into one calibration block
+    (t_capture_ms and the angle), with GAP_MS between clips."""
     parts, off = [], 0.0
     for p in paths:
-        rows = [json.loads(line) for line in open(p)]
-        t = np.array([float(r["timestamp_ms"]) for r in rows]) + off
-        th = [r["arm_elevation_deg"] if r.get("usable") else np.nan for r in rows]
-        parts.append(pd.DataFrame({"t_capture_ms": t, angle_col: th}))
-        off = t.max() + GAP_MS
+        f = read_sidecar(p, angle_col)[["t_capture_ms", angle_col]]
+        f["t_capture_ms"] += off
+        parts.append(f)
+        off = f["t_capture_ms"].max() + GAP_MS
     return pd.concat(parts, ignore_index=True)
+
+
+# ---- calibration reps (reps schema v2, issue #14 / PR #16) ----
+
+def calib_blocks(m, folder, condition="normal", level="unspecified"):
+    """
+    The manifest's source clips as frames blocks, one per source block, read from
+    folder/<block>.jsonl, with block_role = "calib". A sidecar whose sha256 no
+    longer matches the manifest raises, so the reps come from exactly the clips
+    rest_ref / rom_ref were made on. session_id is the manifest's (may be null);
+    side is left missing because the manifest does not record the arm.
+    """
+    hashes = {f["name"]: f["sha256"] for f in m.get("source_files", [])}
+    blocks = []
+    for b in m["source_blocks"]:
+        path = os.path.join(folder, f"{b}.jsonl")
+        want = hashes.get(os.path.basename(path))
+        if want is not None and _sha256(path) != want:
+            raise ValueError(f"{path}: sha256 differs from the calibration manifest")
+        f = read_sidecar(path, m["angle_col"])
+        f.insert(0, "frame_idx", np.arange(len(f)))
+        blocks.append(f.assign(subject_id=m["subject_id"], session_id=m["session_id"],
+                               block_id=b, block_role="calib", condition=condition,
+                               level=level, side=np.nan))
+    return blocks
+
+
+def calib_reps(m, folder, **meta):
+    """
+    Calibration reps for the scorer (block_role "calib"): every source clip
+    segmented and featurised with the manifest's own rest_ref / rom_ref and angle.
+    Returns (reps, blocks); blocks are the frames, e.g. for rep_curves. A rep whose
+    end is outside the clip keeps NaN t_end_ms / duration_s, as everywhere else.
+    """
+    rest, rom, angle = float(m["rest_ref"]), float(m["rom_ref"]), m["angle_col"]
+    blocks = calib_blocks(m, folder, **meta)
+    reps = [rep_features(f, segment_reps(f, rom, rest, angle_col=angle), rest, rom)
+            for f in blocks]
+    return pd.concat(reps, ignore_index=True), blocks
 
 
 def make_manifest(frames, angle_col, subject_id, session_id, source, source_blocks, source_files=(),
