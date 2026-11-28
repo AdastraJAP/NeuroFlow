@@ -433,3 +433,50 @@ def test_calibration_with_too_few_measured_reps_raises_and_says_why():
     f.loc[t > keep_until, "theta_ht_deg"] = np.nan
     with pytest.raises(ValueError, match=f"needs {CALIB_MIN_REPS}"):
         calibrate(f)
+
+
+# ---- frames schema v2 (PR #18): the frames' angle_col tag picks the angle ----
+
+def _tagged(frames, tag="theta_v_deg"):
+    return _v4_like(frames).assign(angle_col=tag)
+
+
+def test_frames_angle_tag_is_used_without_an_argument():
+    frames, truth, _, _ = _load("normal")
+    rest, rom = CALIB_V
+    reps = segment_reps(_tagged(frames), rom, rest)            # no angle_col passed
+    ok, n, _ = validate(frames, truth, reps=reps)
+    assert ok and n == len(truth)
+    assert (reps["angle_col"] == "theta_v_deg").all()
+    assert calibrate(_tagged(frames)) == calibrate(_v4_like(frames), angle_col="theta_v_deg")
+
+
+def test_frames_angle_tag_refuses_another_angle():
+    frames, _, _, _ = _load("normal")
+    rest, rom = CALIB_V
+    with pytest.raises(ValueError, match="measured theta_v_deg, not theta_ht_deg"):
+        segment_reps(_tagged(frames), rom, rest, angle_col="theta_ht_deg")
+    with pytest.raises(ValueError, match="measured"):
+        calibrate(_tagged(frames), angle_col="theta_ht_deg")
+
+
+def test_frames_angle_tag_must_be_complete_and_constant():
+    frames, _, _, _ = _load("normal")
+    rest, rom = CALIB_V
+    mixed = _tagged(frames)
+    mixed.loc[mixed.index[:10], "angle_col"] = "theta_ht_deg"
+    with pytest.raises(ValueError, match="one angle_col"):
+        segment_reps(mixed, rom, rest)
+    holes = _tagged(frames).astype({"angle_col": object})
+    holes.loc[holes.index[:3], "angle_col"] = None
+    with pytest.raises(ValueError, match="3 frames without angle_col"):
+        segment_reps(holes, rom, rest)
+
+
+def test_rep_features_refuse_frames_tagged_with_another_angle():
+    from neuroflow.segmentation.features import rep_features
+    frames, _, _, _ = _load("normal")
+    rest, rom = CALIB_V
+    reps = segment_reps(_v4_like(frames), rom, rest, angle_col="theta_v_deg")
+    with pytest.raises(ValueError, match="measured theta_ht_deg"):
+        rep_features(frames.assign(angle_col="theta_ht_deg"), reps, rest, rom)

@@ -10,16 +10,20 @@ references travel in a small JSON manifest instead:
      "subject_id": "P001", "session_id": "...",  whose calibration it is
      "source": "...", "source_blocks": [...],    what was calibrated on
      "source_files": [{"name": ..., "sha256": ...}], "method": "segment.calibrate",
-     "tilt_slope": ...}                           optional: features.tilt_slope(), deg of
+     "tilt_slope": ...,                           optional: features.tilt_slope(), deg of
                                                   shoulder tilt per deg of elevation
                                                   (null if the block has no tilt data)
+     "side": "left" | "right"}                    optional: the calibrated arm (A5);
+                                                  missing/null on G1 (sidecars have no arm)
 
 check_manifest(m, frames, angle_col) is the only way B8 gets the numbers. It
 raises when:
   - the manifest's angle_col differs from the angle being segmented,
   - the subject differs from the frames' subject,
   - a source block is one of the blocks being evaluated (test clips stay held out),
-  - the values are not finite or rom_ref <= 0.
+  - the values are not finite or rom_ref <= 0,
+  - the manifest records a side and the frames are of the other arm (A5: each
+    arm has its own calibration).
 A different session only warns (and is reported): on G1 the calibration comes
 from separate practice clips, so a same-session calibration isn't possible yet.
 session_id may be null when the source has no session ID (G1 practice clips);
@@ -39,8 +43,8 @@ import os
 import numpy as np
 import pandas as pd
 
-from neuroflow.segmentation.features import TILT_COL, rep_features, tilt_slope
-from neuroflow.segmentation.segment import ANGLE_COLS, calibrate, segment_reps
+from neuroflow.segmentation.features import TILT_COL, rep_features, tilt_slope, with_saved_tilt
+from neuroflow.segmentation.segment import ANGLE_COLS, calibrate, frames_angle_col, segment_reps
 
 MANIFEST_VERSION = 1
 GAP_MS = 1000.0       # practice clips are joined back to back with 1 s of nothing between
@@ -109,10 +113,13 @@ def calib_reps(m, folder, **meta):
     segmented and featurised with the manifest's own rest_ref / rom_ref and angle.
     Returns (reps, blocks); blocks are the frames, e.g. for rep_curves. A rep whose
     end is outside the clip keeps NaN t_end_ms / duration_s, as everywhere else.
-    Tilt uses the manifest's tilt_slope (missing -> max_shoulder_tilt_deg NaN).
+    Tilt uses the manifest's tilt_slope (missing -> max_shoulder_tilt_excess_deg NaN).
     """
+    return _reps_of_blocks(m, calib_blocks(m, folder, **meta))
+
+
+def _reps_of_blocks(m, blocks):
     rest, rom, angle = float(m["rest_ref"]), float(m["rom_ref"]), m["angle_col"]
-    blocks = calib_blocks(m, folder, **meta)
     slope = m.get("tilt_slope")
     reps = [rep_features(f, segment_reps(f, rom, rest, angle_col=angle), rest, rom,
                          tilt_slope=slope)
@@ -120,10 +127,85 @@ def calib_reps(m, folder, **meta):
     return pd.concat(reps, ignore_index=True), blocks
 
 
+# ---- frames schema v2 (Adastra's export_v4_v2, PR #18) ----
+
+def load_export(folder):
+    """
+    (frames, export manifest) from one export_v4_v2 output folder: frames.parquet
+    with V4's saved shoulder_tilt_deg joined from frame_provenance.parquet, and
+    manifest.json (per clip: block_id, clip_id, side, role, source sha256).
+    """
+    with open(os.path.join(folder, "manifest.json")) as f:
+        export = json.load(f)
+    if export.get("schema_version") != 2:
+        raise ValueError(f"{folder}: frames export schema_version {export.get('schema_version')}, "
+                         "expected 2")
+    frames = pd.read_parquet(os.path.join(folder, export["frames_parquet"]))
+    if not (frames["schema_version"] == 2).all():
+        raise ValueError(f"{folder}: frames.parquet is not schema v2")
+    prov = pd.read_parquet(os.path.join(folder, export["provenance_parquet"]))
+    return with_saved_tilt(frames, prov), export
+
+
+def export_calib_blocks(m, frames, export):
+    """
+    The manifest's source blocks taken from a frames v2 export, for calibration
+    reps. Each source block is found by block_id (else clip_id) in the export
+    manifest, and the sha256 of its V4 sidecar (live_pose.jsonl) must be one the
+    calibration manifest recorded for that block, so the reps come from exactly
+    the recordings rest_ref / rom_ref were made on.
+    The frames keep their recorded role (PR #18: a practice clip stays practice);
+    the copies returned here get block_role "calib" because the calibration
+    manifest says so. A test clip is never accepted as calibration. Subject,
+    session, side, condition and level come from the frames and must agree with
+    the manifest where it records them; the angle must be the manifest's.
+    """
+    hashes = {}
+    for f in m.get("source_files", []):
+        hashes.setdefault(f["name"].split(".")[0], set()).add(f["sha256"])
+    clips = export["clips"]
+    blocks = []
+    for b in m["source_blocks"]:
+        found = ([c for c in clips if c["block_id"] == b]
+                 or [c for c in clips if c["clip_id"] == b])
+        if len(found) != 1:
+            raise ValueError(f"calibration block {b}: {len(found)} matching clips in the export")
+        clip = found[0]
+        if b in hashes and clip["sources"]["live_pose.jsonl"]["sha256"] not in hashes[b]:
+            raise ValueError(f"calibration block {b}: the exported recording's sha256 differs "
+                             "from the calibration manifest")
+        f = frames[frames["block_id"].astype(str) == clip["block_id"]]
+        if f.empty:
+            raise ValueError(f"calibration block {b}: no frames for {clip['block_id']}")
+        role = sorted(f["block_role"].astype(str).unique())
+        if role not in (["calib"], ["practice"]):
+            raise ValueError(f"calibration block {b} was recorded as {role}, not calib or practice")
+        frames_angle_col(f, m["angle_col"])            # raises on another angle
+        if sorted(f["subject_id"].astype(str).unique()) != [m["subject_id"]]:
+            raise ValueError(f"calibration block {b} is not subject {m['subject_id']}")
+        sessions = f["session_id"].dropna().astype(str).unique()
+        if m["session_id"] is not None and list(sessions) != [m["session_id"]]:
+            raise ValueError(f"calibration block {b}: session {list(sessions)}, "
+                             f"manifest says {m['session_id']}")
+        if m.get("side") and sorted(f["side"].astype(str).unique()) != [m["side"]]:
+            raise ValueError(f"calibration block {b}: side differs from the manifest's {m['side']}")
+        blocks.append(f.sort_values("frame_idx").assign(block_role="calib"))
+    return blocks
+
+
+def export_calib_reps(m, folder):
+    """calib_reps() from a frames v2 export folder (load_export) instead of sidecars.
+    Returns (reps, blocks)."""
+    frames, export = load_export(folder)
+    return _reps_of_blocks(m, export_calib_blocks(m, frames, export))
+
+
 def make_manifest(frames, angle_col, subject_id, session_id, source, source_blocks, source_files=(),
-                  notes=""):
+                  notes="", side=None):
     """Run calibrate() on a calibration block and record where the numbers came from.
-    session_id None = the source has no session ID (recorded as null, never guessed)."""
+    session_id None = the source has no session ID (recorded as null, never guessed).
+    side None = the arm is not recorded (G1 sidecars); else check_manifest refuses
+    frames of the other arm."""
     rest, rom = calibrate(frames, angle_col=angle_col)
     slope = tilt_slope(frames, angle_col)
     return {
@@ -138,6 +220,7 @@ def make_manifest(frames, angle_col, subject_id, session_id, source, source_bloc
         "source_files": [{"name": os.path.basename(f), "sha256": _sha256(f)} for f in source_files],
         "method": "segment.calibrate",
         "tilt_slope": None if np.isnan(slope) else slope,
+        "side": side,
         "notes": notes,
     }
 
@@ -172,6 +255,10 @@ def check_manifest(m, frames, angle_col):
     subjects = sorted(frames["subject_id"].astype(str).unique())
     if subjects != [m["subject_id"]]:
         raise ValueError(f"calibration is for subject {m['subject_id']}, frames hold {subjects}")
+    if m.get("side") and "side" in frames.columns:
+        sides = sorted(frames["side"].dropna().astype(str).unique())
+        if sides != [m["side"]]:
+            raise ValueError(f"calibration is for the {m['side']} arm, frames are {sides}")
     overlap = sorted(set(m["source_blocks"]) & set(frames["block_id"].astype(str)))
     if overlap:
         raise ValueError(f"calibration source blocks {overlap} are also being evaluated; "
@@ -195,13 +282,14 @@ def main():
     g.add_argument("--no-session", action="store_true", help="the source has no session ID")
     p.add_argument("--note", default="", help="free text kept in the manifest (e.g. file provenance)")
     p.add_argument("--angle", default="theta_v_deg")
+    p.add_argument("--side", choices=("left", "right"), help="the calibrated arm, if known")
     p.add_argument("--out", required=True)
     a = p.parse_args()
     blocks = [os.path.splitext(os.path.basename(f))[0] for f in a.jsonl]
     m = make_manifest(practice_frames(a.jsonl, a.angle), a.angle, a.subject,
                       None if a.no_session else a.session,
                       source="V4 practice sidecars, joined back to back", source_blocks=blocks,
-                      source_files=a.jsonl, notes=a.note)
+                      source_files=a.jsonl, notes=a.note, side=a.side)
     save_manifest(m, a.out)
     print(f"rest_ref {m['rest_ref']:.3f} deg, rom_ref {m['rom_ref']:.3f} deg on {a.angle} "
           f"from {blocks} -> {a.out}")

@@ -89,10 +89,32 @@ ANGLE_COL = "theta_ht_deg"
 ANGLE_COLS = ("theta_ht_deg", "theta_v_deg")
 
 
-def angle_signal(frames, angle_col=ANGLE_COL):
-    """(frames sorted by time, t_ms, raw angle) for the chosen angle column.
-    Fails loudly if the column is unknown, missing or has no values, instead of
-    letting the segmenter quietly find 0 reps."""
+def frames_angle_col(frames, angle_col=None):
+    """
+    Angle column to segment: the frames' own angle_col tag (frames schema v2,
+    PR #18) if they carry one, else the angle_col passed, else ANGLE_COL (v1
+    frames and the mocks have no tag). A passed angle that differs from the tag
+    raises, as does a tag that is missing on some rows or not constant: the
+    frames say which angle was measured, the caller can't override it.
+    """
+    if "angle_col" not in frames.columns:
+        return angle_col or ANGLE_COL
+    tag = frames["angle_col"]
+    if tag.isna().any():
+        raise ValueError(f"{int(tag.isna().sum())} frames without angle_col")
+    tags = sorted(tag.astype(str).unique())
+    if len(tags) != 1:
+        raise ValueError(f"one block must have one angle_col, got {tags}")
+    if angle_col is not None and angle_col != tags[0]:
+        raise ValueError(f"these frames measured {tags[0]}, not {angle_col}")
+    return tags[0]
+
+
+def angle_signal(frames, angle_col=None):
+    """(frames sorted by time, t_ms, raw angle) for the chosen angle column
+    (frames_angle_col). Fails loudly if the column is unknown, missing or has no
+    values, instead of letting the segmenter quietly find 0 reps."""
+    angle_col = frames_angle_col(frames, angle_col)
     if angle_col not in ANGLE_COLS:
         raise ValueError(f"angle_col must be one of {ANGLE_COLS}, got {angle_col!r}")
     if angle_col not in frames.columns or frames[angle_col].isna().all():
@@ -379,18 +401,19 @@ def _run(frames, t_high, t_low, method, angle_col=ANGLE_COL):
     return frames, reps, [float(theta_s[p]) for _, p, _ in kept], len(det) - len(kept)
 
 
-def segment_fixed(frames, method="pct_range", t_high=T_HIGH, t_low=T_LOW, angle_col=ANGLE_COL):
+def segment_fixed(frames, method="pct_range", t_high=T_HIGH, t_low=T_LOW, angle_col=None):
     """
     B2: segment one block of frames.parquet into reps with fixed thresholds (deg).
     Returns a DataFrame with the reps.parquet timing columns.
     """
+    angle_col = frames_angle_col(frames, angle_col)
     frames, reps, _, n_gap = _run(frames, t_high, t_low, method, angle_col)
     out = _rep_table(frames, reps, f"fsm_fixed_{method}", angle_col)
     out.attrs["dropped_gap_reps"] = n_gap
     return out
 
 
-def calibrate(frames, angle_col=ANGLE_COL):
+def calibrate(frames, angle_col=None):
     """
     Estimate (rest_ref, rom_ref) in degrees from a calibration block (~10 normal reps).
     Self-scaling, so it also works for a user with a small range:
@@ -424,12 +447,14 @@ def calibrate(frames, angle_col=ANGLE_COL):
     return rest, rom
 
 
-def segment_reps(frames, rom_ref, rest_ref=None, method="pct_range", angle_col=ANGLE_COL):
+def segment_reps(frames, rom_ref, rest_ref=None, method="pct_range", angle_col=None):
     """
     B3: segment one block with thresholds scaled to the user's calibrated range.
     rom_ref, rest_ref come from calibrate() on a separate calibration block, on the
     same angle_col; if rest_ref is None it is estimated from this block (10th percentile).
+    angle_col: the frames' own angle_col tag when they carry one (frames_angle_col).
     """
+    angle_col = frames_angle_col(frames, angle_col)
     if rest_ref is None:
         _, _, theta = angle_signal(frames, angle_col)
         rest_ref = float(np.nanpercentile(theta, 10))

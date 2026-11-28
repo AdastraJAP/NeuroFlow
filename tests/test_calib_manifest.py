@@ -143,3 +143,90 @@ def test_calib_reps_refuse_a_changed_sidecar(frames, tmp_path):
         f.write("\n" + json.dumps({"timestamp_ms": 1e9, "arm_elevation_deg": 10.0, "usable": 1}))
     with pytest.raises(ValueError, match="sha256"):
         calib_reps(m, tmp_path)
+
+
+# ---- calibration reps from a frames v2 export (Adastra's export_v4_v2, PR #18) ----
+
+def _export(tmp_path, frames, paths, role="practice", side="right", schema=2):
+    """A minimal export_v4_v2 output folder: the practice sidecars' frames as v2
+    frames (original role kept), provenance with the saved tilt, and manifest.json
+    with each recording's live_pose sha256."""
+    from neuroflow.segmentation.calib_manifest import _sha256
+    out = tmp_path / "export"
+    out.mkdir()
+    blocks, prov, clips = [], [], []
+    for p in paths:
+        b = os.path.splitext(os.path.basename(p))[0]
+        f = frames.assign(schema_version=schema, subject_id="P001", session_id=None, block_id=b,
+                          side=side, block_role=role, angle_col="theta_v_deg",
+                          theta_ht_deg=np.nan)
+        blocks.append(f)
+        prov.append(pd.DataFrame({"block_id": b, "frame_idx": f["frame_idx"],
+                                  "t_capture_ms": f["t_capture_ms"], "source_usable": True,
+                                  "source_status": "ok", "shoulder_tilt_deg": 1.0}))
+        clips.append({"clip_id": b, "block_id": b, "side": side, "block_role": role,
+                      "sources": {"live_pose.jsonl": {"path": f"{b}.live_pose.jsonl",
+                                                      "sha256": _sha256(p)}}})
+    pd.concat(blocks, ignore_index=True).astype({"session_id": "string"}).to_parquet(
+        out / "frames.parquet", index=False)
+    pd.concat(prov, ignore_index=True).to_parquet(out / "frame_provenance.parquet", index=False)
+    (out / "manifest.json").write_text(json.dumps({
+        "schema_version": schema, "frames_parquet": "frames.parquet",
+        "provenance_parquet": "frame_provenance.parquet", "clips": clips}))
+    return out
+
+
+def test_export_calib_reps_match_sidecar_reps(frames, tmp_path):
+    from neuroflow.segmentation.calib_manifest import calib_reps, export_calib_reps, load_export
+    paths = _sidecars(tmp_path, frames)
+    m = _calib_manifest(paths)
+    out = _export(tmp_path, frames, paths)
+    reps, blocks = export_calib_reps(m, out)
+    old, _ = calib_reps(m, tmp_path)
+    assert (reps["block_role"] == "calib").all()
+    assert (reps["side"] == "right").all() and reps["session_id"].isna().all()
+    assert reps["rep_id"].tolist() == old["rep_id"].tolist()
+    for col in ("t_start_ms", "t_end_ms", "max_shoulder_tilt_deg", "max_shoulder_tilt_excess_deg"):
+        np.testing.assert_allclose(reps[col], old[col], equal_nan=True)
+    stored, _ = load_export(out)                               # the export itself is untouched
+    assert (stored["block_role"] == "practice").all()
+    assert all((b["block_role"] == "calib").all() for b in blocks)
+
+
+def test_export_calib_refuses_another_recording_or_role(frames, tmp_path):
+    from neuroflow.segmentation.calib_manifest import export_calib_reps
+    paths = _sidecars(tmp_path, frames)
+    m = _calib_manifest(paths)
+    other = dict(m, source_files=[dict(f, sha256="0" * 64) for f in m["source_files"]])
+    out = _export(tmp_path, frames, paths)
+    with pytest.raises(ValueError, match="sha256 differs"):
+        export_calib_reps(other, out)
+    with pytest.raises(ValueError, match="0 matching clips"):
+        export_calib_reps(dict(m, source_blocks=["complete_99"]), out)
+    with pytest.raises(ValueError, match="side differs"):
+        export_calib_reps(dict(m, side="left"), out)
+    with pytest.raises(ValueError, match="not subject"):
+        export_calib_reps(dict(m, subject_id="P002"), out)
+    with pytest.raises(ValueError, match="made on|measured"):
+        export_calib_reps(dict(m, angle_col="theta_ht_deg"), out)
+
+
+def test_export_calib_refuses_a_test_clip(frames, tmp_path):
+    from neuroflow.segmentation.calib_manifest import export_calib_reps
+    paths = _sidecars(tmp_path, frames)
+    with pytest.raises(ValueError, match="recorded as \\['test'\\]"):
+        export_calib_reps(_calib_manifest(paths), _export(tmp_path, frames, paths, role="test"))
+
+
+def test_load_export_refuses_schema_1(frames, tmp_path):
+    from neuroflow.segmentation.calib_manifest import load_export
+    paths = _sidecars(tmp_path, frames)
+    with pytest.raises(ValueError, match="schema_version 1"):
+        load_export(_export(tmp_path, frames, paths, schema=1))
+
+
+def test_manifest_side_refuses_the_other_arm(manifest, frames):
+    assert make_manifest.__defaults__[-1] is None and manifest["side"] is None
+    check_manifest(dict(manifest, side="right"), frames, "theta_v_deg")
+    with pytest.raises(ValueError, match="right arm, frames are \\['left'\\]"):
+        check_manifest(dict(manifest, side="right"), frames.assign(side="left"), "theta_v_deg")

@@ -436,3 +436,36 @@ def test_rep_features_v2_columns_and_tilt_nan():
     f["shoulder_tilt_deg"] = np.where((np.arange(len(f)) % 3) == 0, 3.0, np.nan)
     v = rep_features(f, segment_reps(f, rom, rest), rest, rom)["max_shoulder_tilt_deg"]
     assert v.isna().all()
+
+
+# ---- V4's saved tilt from frame_provenance.parquet (frames schema v2, PR #18) ----
+
+def _prov(frames, tilt=2.5):
+    return pd.DataFrame({"block_id": frames["block_id"], "frame_idx": frames["frame_idx"],
+                         "t_capture_ms": frames["t_capture_ms"], "source_usable": True,
+                         "source_status": "ok", "shoulder_tilt_deg": tilt})
+
+
+def test_saved_tilt_is_joined_and_preferred_over_landmarks():
+    from neuroflow.segmentation.features import tilt_signal, with_saved_tilt
+    frames = pd.read_parquet(os.path.join(FX, "mock_frames_normal.parquet"))
+    prov = _prov(frames).sample(frac=1.0, random_state=0)      # order must not matter
+    prov.loc[prov.index[0], "shoulder_tilt_deg"] = np.nan
+    out = with_saved_tilt(frames, prov)
+    sig = tilt_signal(out)
+    assert np.isnan(sig).sum() == 1 and np.nanmax(np.abs(sig - 2.5)) == 0.0
+    assert list(out.columns[:-1]) == list(frames.columns)
+
+
+def test_saved_tilt_refuses_mismatched_provenance():
+    from neuroflow.segmentation.features import with_saved_tilt
+    frames = pd.read_parquet(os.path.join(FX, "mock_frames_normal.parquet"))
+    with pytest.raises(ValueError, match="no provenance row"):
+        with_saved_tilt(frames, _prov(frames).iloc[1:])
+    shifted = _prov(frames).assign(t_capture_ms=frames["t_capture_ms"] + 1)
+    with pytest.raises(ValueError, match="disagree on t_capture_ms"):
+        with_saved_tilt(frames, shifted)
+    with pytest.raises(ValueError, match="repeats"):
+        with_saved_tilt(frames, pd.concat([_prov(frames), _prov(frames).iloc[:1]]))
+    with pytest.raises(ValueError, match="already have"):
+        with_saved_tilt(frames.assign(shoulder_tilt_deg=0.0), _prov(frames))

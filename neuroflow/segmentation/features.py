@@ -289,8 +289,36 @@ def tilt_from_landmarks(frames):
     return tilt
 
 
+FRAME_KEY = ["block_id", "frame_idx"]
+
+
+def with_saved_tilt(frames, provenance):
+    """
+    frames plus V4's saved shoulder_tilt_deg from Adastra's frame_provenance.parquet
+    (frames schema v2, PR #18), joined on (block_id, frame_idx). The saved value is
+    what V4 measured live; tilt_signal() prefers it over the landmark formula.
+    Raises if a frame has no provenance row, if the keys repeat, or if the two
+    tables disagree on t_capture_ms (they would describe different frames).
+    """
+    if TILT_COL in frames.columns:
+        raise ValueError(f"frames already have {TILT_COL}")
+    prov = provenance[FRAME_KEY + ["t_capture_ms", TILT_COL]]
+    if prov.duplicated(FRAME_KEY).any():
+        raise ValueError("frame provenance repeats a (block_id, frame_idx)")
+    keys = frames[FRAME_KEY].astype({"block_id": str, "frame_idx": "int64"})
+    prov = prov.astype({"block_id": str, "frame_idx": "int64"})
+    m = keys.merge(prov, on=FRAME_KEY, how="left", validate="many_to_one")
+    if m["t_capture_ms"].isna().any():
+        raise ValueError(f"{int(m['t_capture_ms'].isna().sum())} frames have no provenance row")
+    if (m["t_capture_ms"].to_numpy(dtype=float)
+            != frames["t_capture_ms"].to_numpy(dtype=float)).any():
+        raise ValueError("frames and frame provenance disagree on t_capture_ms")
+    return frames.assign(**{TILT_COL: m[TILT_COL].to_numpy(dtype=float)})
+
+
 def tilt_signal(frames):
-    """Per-frame tilt: the shoulder_tilt_deg column if there, else from the shoulder
+    """Per-frame tilt: the shoulder_tilt_deg column if there (V4's saved value:
+    sidecars, or with_saved_tilt() on frames v2), else from the shoulder
     landmarks, else None (no tilt data)."""
     if TILT_COL in frames.columns:
         return frames[TILT_COL].to_numpy(dtype=float)
