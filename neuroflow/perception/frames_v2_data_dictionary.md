@@ -58,7 +58,9 @@ historical frame/pose association independently.
 ## Contract boundaries
 
 This frame export does not define B's repetition role conversion, DTW curve
-provenance, C's scoring behavior, or a bilateral frame schema. The proposed
-calibration-corrected `max_shoulder_tilt_deg` definition is unresolved and is
-not implemented here. The frozen G1 v1 export and data dictionary remain
-unchanged.
+provenance, C's scoring behavior, or a bilateral frame schema.
+Repetition-level shoulder-tilt features are defined separately in issue #14:
+`max_shoulder_tilt_deg` is rest-corrected, while
+`max_shoulder_tilt_excess_deg` additionally removes the calibration-fitted
+elevation component. Neither is calculated by this frame exporter. The frozen
+G1 v1 export and data dictionary remain unchanged.
