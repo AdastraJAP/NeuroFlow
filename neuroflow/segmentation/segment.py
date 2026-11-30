@@ -347,12 +347,18 @@ REPS_SCHEMA_VERSION = 2
 # Same names and order as 7willA's reps contract (fixtures/make_mock_reps.py, v1), plus
 # the schema v2 additions (issue #14):
 #   block_role  the block's role, copied from frames.parquet: calib | practice | test
-#               (missing when the frames don't carry it, e.g. schema v1; never guessed)
+#               (missing when the frames don't carry it, e.g. schema v1; never guessed).
+#               It is how the block was recorded, the same meaning as in the frames
+#               (PR #18 review, 7willA): never rewritten by B.
+#   is_calib    whether the rep is calibration (bool): block_role == "calib" here;
+#               calib_manifest sets True on the blocks a calibration manifest names
+#               (e.g. G1's practice clips). Missing only when block_role is, so the
+#               scorer falls back to its v1 rule.
 #   angle_col   which elevation angle was segmented (proposed in PR #3)
 # session_id may be null (G1's complete_07-09 have no session ID). The feature columns
 # rep_features() adds are listed in features.FEATURE_COLUMNS.
 REP_COLUMNS = ["schema_version", "rep_id", "subject_id", "session_id", "block_id",
-               "block_role", "condition", "level", "side", "seg_method", "angle_col",
+               "block_role", "is_calib", "condition", "level", "side", "seg_method", "angle_col",
                "t_start_ms", "t_peak_ms", "t_end_ms", "duration_s"]
 BLOCK_ROLES = ("calib", "practice", "test")
 
@@ -386,6 +392,7 @@ def _rep_table(frames, reps, seg_method, angle_col=ANGLE_COL):
             "session_id": first["session_id"],
             "block_id": first["block_id"],
             "block_role": role,
+            "is_calib": pd.NA if role is None else role == "calib",
             "condition": first["condition"],
             "level": first["level"],
             "side": first.get("side", np.nan),      # working arm, from frames.parquet
@@ -396,7 +403,7 @@ def _rep_table(frames, reps, seg_method, angle_col=ANGLE_COL):
             "t_end_ms": t_e,
             "duration_s": (t_e - t_s) / 1000.0,
         })
-    out = pd.DataFrame(rows, columns=REP_COLUMNS)
+    out = pd.DataFrame(rows, columns=REP_COLUMNS).astype({"is_calib": "boolean"})
     # Also keep the angle in the table's metadata: a block with 0 reps has no
     # angle_col values, and downstream must not fall back to the default angle.
     # (Survives .copy() and to_parquet / read_parquet.)

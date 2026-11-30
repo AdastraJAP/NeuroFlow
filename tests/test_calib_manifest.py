@@ -97,7 +97,7 @@ def test_unrecorded_session_is_null_and_warns(manifest, frames, tmp_path):
     assert len(warnings) == 1 and "not recorded" in warnings[0] and "no session ID" in warnings[0]
 
 
-# ---- calibration reps, block_role "calib" (reps schema v2, issue #14 / PR #16) ----
+# ---- calibration reps: recorded role kept, is_calib True (reps schema v2, #14 / PR #18) ----
 
 def _sidecars(tmp_path, frames, blocks=("complete_07", "complete_08")):
     """Write mock normal frames as V4 practice sidecars, one per block."""
@@ -125,7 +125,7 @@ def test_calib_reps_carry_role_and_manifest_references(frames, tmp_path):
     m = _calib_manifest(paths)
     reps, blocks = calib_reps(m, tmp_path)
     assert len(blocks) == 2 and len(reps) > 0
-    assert (reps["block_role"] == "calib").all()
+    assert (reps["block_role"] == "practice").all() and reps["is_calib"].all()
     assert (reps["angle_col"] == "theta_v_deg").all()
     assert reps["session_id"].isna().all() and reps["side"].isna().all()
     assert set(reps["block_id"]) == {"complete_07", "complete_08"}
@@ -183,14 +183,14 @@ def test_export_calib_reps_match_sidecar_reps(frames, tmp_path):
     out = _export(tmp_path, frames, paths)
     reps, blocks = export_calib_reps(m, out)
     old, _ = calib_reps(m, tmp_path)
-    assert (reps["block_role"] == "calib").all()
+    assert (reps["block_role"] == "practice").all() and reps["is_calib"].all()
     assert (reps["side"] == "right").all() and reps["session_id"].isna().all()
     assert reps["rep_id"].tolist() == old["rep_id"].tolist()
     for col in ("t_start_ms", "t_end_ms", "max_shoulder_tilt_deg", "max_shoulder_tilt_excess_deg"):
         np.testing.assert_allclose(reps[col], old[col], equal_nan=True)
     stored, _ = load_export(out)                               # the export itself is untouched
     assert (stored["block_role"] == "practice").all()
-    assert all((b["block_role"] == "calib").all() for b in blocks)
+    assert all((b["block_role"] == "practice").all() for b in blocks)
 
 
 def test_export_calib_refuses_another_recording_or_role(frames, tmp_path):
@@ -246,7 +246,7 @@ def test_export_hash_accepts_line_ending_changes_only(frames, tmp_path):
         (crlf / p.name).write_bytes(p.read_bytes().replace(b"\n", b"\r\n"))
     out = _export(tmp_path, frames, [crlf / p.name for p in paths])
     reps, _ = export_calib_reps(m, out)                                   # accepted
-    assert (reps["block_role"] == "calib").all()
+    assert reps["is_calib"].all()
     old = dict(m, source_files=[{"name": f["name"], "sha256": f["sha256"]}
                                 for f in m["source_files"]])
     with pytest.raises(ValueError, match="sha256 differs"):              # raw hash only: refused
@@ -283,3 +283,13 @@ def test_calib_reps_take_the_manifest_side(frames, tmp_path):
     m = dict(_calib_manifest(_sidecars(tmp_path, frames)), side="right")
     reps, _ = calib_reps(m, tmp_path)
     assert (reps["side"] == "right").all()
+
+
+def test_calib_reps_keep_a_dedicated_calib_role(frames, tmp_path):
+    from neuroflow.segmentation.calib_manifest import calib_reps, export_calib_reps
+    paths = _sidecars(tmp_path, frames)
+    m = _calib_manifest(paths)
+    reps, _ = export_calib_reps(m, _export(tmp_path, frames, paths, role="calib"))
+    assert (reps["block_role"] == "calib").all() and reps["is_calib"].all()
+    with pytest.raises(ValueError, match="calib or practice, not 'test'"):
+        calib_reps(m, tmp_path, block_role="test")

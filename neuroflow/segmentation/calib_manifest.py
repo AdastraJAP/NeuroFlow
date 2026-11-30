@@ -104,15 +104,19 @@ def practice_frames(paths, angle_col="theta_v_deg"):
 
 # ---- calibration reps (reps schema v2, issue #14 / PR #16) ----
 
-def calib_blocks(m, folder, condition="normal", level="unspecified"):
+def calib_blocks(m, folder, condition="normal", level="unspecified", block_role="practice"):
     """
     The manifest's source clips as frames blocks, one per source block, read from
-    folder/<block>.jsonl, with block_role = "calib". A sidecar whose sha256 no
+    folder/<block>.jsonl. block_role is the clips' recorded role (sidecars don't
+    carry it; G1's complete_07-09 are "practice", Adastra, PR #18); the reps get
+    is_calib = True from the manifest instead of a rewritten role. A sidecar whose sha256 no
     longer matches the manifest raises, so the reps come from exactly the clips
     rest_ref / rom_ref were made on. session_id is the manifest's (may be null);
     side is the manifest's arm, missing if it records none (sidecar rows of
     schema-3 recordings have no arm).
     """
+    if block_role not in ("calib", "practice"):
+        raise ValueError(f"calibration clips must be recorded as calib or practice, not {block_role!r}")
     hashes = {f["name"]: f["sha256"] for f in m.get("source_files", [])}
     blocks = []
     for b in m["source_blocks"]:
@@ -123,14 +127,14 @@ def calib_blocks(m, folder, condition="normal", level="unspecified"):
         f = read_sidecar(path, m["angle_col"])
         f.insert(0, "frame_idx", np.arange(len(f)))
         blocks.append(f.assign(subject_id=m["subject_id"], session_id=m["session_id"],
-                               block_id=b, block_role="calib", condition=condition,
+                               block_id=b, block_role=block_role, condition=condition,
                                level=level, side=m.get("side") or np.nan))
     return blocks
 
 
 def calib_reps(m, folder, **meta):
     """
-    Calibration reps for the scorer (block_role "calib"): every source clip
+    Calibration reps for the scorer (is_calib True): every source clip
     segmented and featurised with the manifest's own rest_ref / rom_ref and angle.
     Returns (reps, blocks); blocks are the frames, e.g. for rep_curves. A rep whose
     end is outside the clip keeps NaN t_end_ms / duration_s, as everywhere else.
@@ -145,7 +149,9 @@ def _reps_of_blocks(m, blocks):
     reps = [rep_features(f, segment_reps(f, rom, rest, angle_col=angle), rest, rom,
                          tilt_slope=slope)
             for f in blocks]
-    return pd.concat(reps, ignore_index=True), blocks
+    reps = pd.concat(reps, ignore_index=True)
+    reps["is_calib"] = pd.array([True] * len(reps), dtype="boolean")   # named by the manifest
+    return reps, blocks
 
 
 # ---- frames schema v2 (Adastra's export_v4_v2, PR #18) ----
@@ -177,9 +183,9 @@ def export_calib_blocks(m, frames, export):
     the hashes the calibration manifest recorded for that block (HASH_KEYS: the
     copy as read, LF, CRLF), so the reps come from exactly the recordings
     rest_ref / rom_ref were made on, up to line endings.
-    The frames keep their recorded role (PR #18: a practice clip stays practice);
-    the copies returned here get block_role "calib" because the calibration
-    manifest says so. A test clip is never accepted as calibration. Subject,
+    The frames and the reps keep their recorded role (PR #18: a practice clip
+    stays practice); the reps get is_calib = True because the calibration
+    manifest names them. A test clip is never accepted as calibration. Subject,
     session, side, condition and level come from the frames and must agree with
     the manifest where it records them; the angle must be the manifest's.
     """
@@ -213,7 +219,7 @@ def export_calib_blocks(m, frames, export):
                              f"manifest says {m['session_id']}")
         if m.get("side") and sorted(f["side"].astype(str).unique()) != [m["side"]]:
             raise ValueError(f"calibration block {b}: side differs from the manifest's {m['side']}")
-        blocks.append(f.sort_values("frame_idx").assign(block_role="calib"))
+        blocks.append(f.sort_values("frame_idx"))
     return blocks
 
 

@@ -141,7 +141,7 @@ def test_rep_columns_match_7willA_contract():
     from make_mock_reps import REP_COLUMNS as C_COLUMNS
     from neuroflow.segmentation.segment import REP_COLUMNS
     # 7willA's mock is still schema v1: leave out the v2 additions (issue #14)
-    ours = [c for c in REP_COLUMNS if c not in ("angle_col", "block_role")]
+    ours = [c for c in REP_COLUMNS if c not in ("angle_col", "block_role", "is_calib")]
     assert set(ours) <= set(C_COLUMNS)
     assert ours == [c for c in C_COLUMNS if c in ours]        # same relative order
 
@@ -161,6 +161,7 @@ def test_block_role_copied_from_frames():
     for role in ("calib", "practice", "test"):
         reps = segment_reps(frames.assign(block_role=role), rom, rest)
         assert len(reps) > 0 and (reps["block_role"] == role).all()
+        assert reps["is_calib"].dtype == "boolean" and (reps["is_calib"] == (role == "calib")).all()
     assert (segment_fixed(frames.assign(block_role="test"))["block_role"] == "test").all()
 
 
@@ -170,6 +171,7 @@ def test_v1_frames_without_block_role_give_missing_role(tmp_path):
     reps = segment_reps(frames, rom, rest)
     assert list(reps.columns) == REP_COLUMNS
     assert len(reps) > 0 and reps["block_role"].isna().all()   # unknown, never guessed
+    assert reps["is_calib"].isna().all()                      # the scorer's v1 rule decides
     path = tmp_path / "reps.parquet"
     reps.to_parquet(path)
     assert pd.read_parquet(path)["block_role"].isna().all()
