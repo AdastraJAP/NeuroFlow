@@ -9,7 +9,9 @@ references travel in a small JSON manifest instead:
      "rest_ref": ..., "rom_ref": ...,            exact values from calibrate()
      "subject_id": "P001", "session_id": "...",  whose calibration it is
      "source": "...", "source_blocks": [...],    what was calibrated on
-     "source_files": [{"name": ..., "sha256": ...}], "method": "segment.calibrate",
+     "source_files": [{"name": ..., "sha256": ...,  the file as read
+                       "sha256_lf": ..., "sha256_crlf": ...}],   line endings as LF / CRLF
+     "method": "segment.calibrate",
      "tilt_slope": ...,                           optional: features.tilt_slope(), deg of
                                                   shoulder tilt per deg of elevation
                                                   (null if the block has no tilt data)
@@ -58,6 +60,24 @@ def _sha256(path):
     return h.hexdigest()
 
 
+# Hash policy (PR #18 review): B's sidecars are LF copies of the recorder's CRLF
+# files, so their raw hashes differ from the export manifest's. Each source file
+# keeps three hashes: as read, with every line ending made LF, and made CRLF. A
+# recording is accepted as the same source only if its raw hash is one of these,
+# i.e. it differs from B's copy by line endings alone; any other byte change fails.
+HASH_KEYS = ("sha256", "sha256_lf", "sha256_crlf")
+
+
+def _hashes(path):
+    """{"name", "sha256", "sha256_lf", "sha256_crlf"} for one source file."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    lf = raw.replace(b"\r\n", b"\n")
+    return {"name": os.path.basename(path), "sha256": hashlib.sha256(raw).hexdigest(),
+            "sha256_lf": hashlib.sha256(lf).hexdigest(),
+            "sha256_crlf": hashlib.sha256(lf.replace(b"\n", b"\r\n")).hexdigest()}
+
+
 def read_sidecar(path, angle_col="theta_v_deg"):
     """One V4 practice sidecar (one JSON object per frame): t_capture_ms, the
     elevation angle and shoulder_tilt_deg. Frames marked not usable get NaN."""
@@ -90,7 +110,8 @@ def calib_blocks(m, folder, condition="normal", level="unspecified"):
     folder/<block>.jsonl, with block_role = "calib". A sidecar whose sha256 no
     longer matches the manifest raises, so the reps come from exactly the clips
     rest_ref / rom_ref were made on. session_id is the manifest's (may be null);
-    side is left missing because the manifest does not record the arm.
+    side is the manifest's arm, missing if it records none (sidecar rows of
+    schema-3 recordings have no arm).
     """
     hashes = {f["name"]: f["sha256"] for f in m.get("source_files", [])}
     blocks = []
@@ -103,7 +124,7 @@ def calib_blocks(m, folder, condition="normal", level="unspecified"):
         f.insert(0, "frame_idx", np.arange(len(f)))
         blocks.append(f.assign(subject_id=m["subject_id"], session_id=m["session_id"],
                                block_id=b, block_role="calib", condition=condition,
-                               level=level, side=np.nan))
+                               level=level, side=m.get("side") or np.nan))
     return blocks
 
 
@@ -133,7 +154,8 @@ def load_export(folder):
     """
     (frames, export manifest) from one export_v4_v2 output folder: frames.parquet
     with V4's saved shoulder_tilt_deg joined from frame_provenance.parquet, and
-    manifest.json (per clip: block_id, clip_id, side, role, source sha256).
+    manifest.json (per clip: block_id, clip_id, side, role, sha256 of the original
+    recorder files).
     """
     with open(os.path.join(folder, "manifest.json")) as f:
         export = json.load(f)
@@ -151,9 +173,10 @@ def export_calib_blocks(m, frames, export):
     """
     The manifest's source blocks taken from a frames v2 export, for calibration
     reps. Each source block is found by block_id (else clip_id) in the export
-    manifest, and the sha256 of its V4 sidecar (live_pose.jsonl) must be one the
-    calibration manifest recorded for that block, so the reps come from exactly
-    the recordings rest_ref / rom_ref were made on.
+    manifest, and the sha256 of its V4 sidecar (live_pose.jsonl) must be one of
+    the hashes the calibration manifest recorded for that block (HASH_KEYS: the
+    copy as read, LF, CRLF), so the reps come from exactly the recordings
+    rest_ref / rom_ref were made on, up to line endings.
     The frames keep their recorded role (PR #18: a practice clip stays practice);
     the copies returned here get block_role "calib" because the calibration
     manifest says so. A test clip is never accepted as calibration. Subject,
@@ -162,7 +185,8 @@ def export_calib_blocks(m, frames, export):
     """
     hashes = {}
     for f in m.get("source_files", []):
-        hashes.setdefault(f["name"].split(".")[0], set()).add(f["sha256"])
+        hashes.setdefault(f["name"].split(".")[0], set()).update(
+            f[k] for k in HASH_KEYS if f.get(k))
     clips = export["clips"]
     blocks = []
     for b in m["source_blocks"]:
@@ -173,7 +197,7 @@ def export_calib_blocks(m, frames, export):
         clip = found[0]
         if b in hashes and clip["sources"]["live_pose.jsonl"]["sha256"] not in hashes[b]:
             raise ValueError(f"calibration block {b}: the exported recording's sha256 differs "
-                             "from the calibration manifest")
+                             "from the calibration manifest (also with LF or CRLF line endings)")
         f = frames[frames["block_id"].astype(str) == clip["block_id"]]
         if f.empty:
             raise ValueError(f"calibration block {b}: no frames for {clip['block_id']}")
@@ -200,6 +224,23 @@ def export_calib_reps(m, folder):
     return _reps_of_blocks(m, export_calib_blocks(m, frames, export))
 
 
+def manifest_reps(m, frames):
+    """
+    Reps for evaluation through the calibration manifest (PR #15 review: the
+    references are only used with the angle they were made on). For frames of
+    one subject: the angle is the frames' own (frames_angle_col, which raises if
+    it isn't the manifest's), check_manifest() checks subject, side, held-out
+    source blocks and values, then each block is segmented and featurised with
+    the manifest's rest_ref / rom_ref / tilt_slope. Returns (reps, warnings).
+    """
+    angle = frames_angle_col(frames, m["angle_col"])
+    rest, rom, warnings = check_manifest(m, frames, angle)
+    reps = [rep_features(f, segment_reps(f, rom, rest, angle_col=angle), rest, rom,
+                         tilt_slope=m.get("tilt_slope"))
+            for _, f in frames.groupby("block_id", sort=True)]
+    return pd.concat(reps, ignore_index=True), warnings
+
+
 def make_manifest(frames, angle_col, subject_id, session_id, source, source_blocks, source_files=(),
                   notes="", side=None):
     """Run calibrate() on a calibration block and record where the numbers came from.
@@ -217,7 +258,7 @@ def make_manifest(frames, angle_col, subject_id, session_id, source, source_bloc
         "session_id": None if session_id is None else str(session_id),
         "source": source,
         "source_blocks": [str(b) for b in source_blocks],
-        "source_files": [{"name": os.path.basename(f), "sha256": _sha256(f)} for f in source_files],
+        "source_files": [_hashes(f) for f in source_files],
         "method": "segment.calibrate",
         "tilt_slope": None if np.isnan(slope) else slope,
         "side": side,

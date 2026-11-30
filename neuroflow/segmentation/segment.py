@@ -121,7 +121,23 @@ def angle_signal(frames, angle_col=None):
         raise ValueError(f"{angle_col} has no values in these frames; "
                          f"try another angle_col (one of {ANGLE_COLS})")
     frames = frames.sort_values("t_capture_ms")
-    return frames, frames["t_capture_ms"].to_numpy(dtype=float), frames[angle_col].to_numpy(dtype=float)
+    t = frames["t_capture_ms"].to_numpy(dtype=float)
+    check_timestamps(t)
+    return frames, t, frames[angle_col].to_numpy(dtype=float)
+
+
+def check_timestamps(t_ms):
+    """Capture times (sorted) must all be finite and distinct (PR #15 review). A
+    missing or repeated time would make gap lengths, smoothing and boundaries
+    meaningless, so it raises instead of being repaired: fix the export."""
+    t_ms = np.asarray(t_ms, dtype=float)
+    bad = int((~np.isfinite(t_ms)).sum())
+    if bad:
+        raise ValueError(f"{bad} frames have a missing or non-finite t_capture_ms")
+    dup = int((np.diff(t_ms) == 0).sum())
+    if dup:
+        raise ValueError(f"{dup} frames repeat the previous t_capture_ms; "
+                         "one block must have strictly increasing capture times")
 
 
 def reps_angle_col(reps, angle_col=None):

@@ -480,3 +480,18 @@ def test_rep_features_refuse_frames_tagged_with_another_angle():
     reps = segment_reps(_v4_like(frames), rom, rest, angle_col="theta_v_deg")
     with pytest.raises(ValueError, match="measured theta_ht_deg"):
         rep_features(frames.assign(angle_col="theta_ht_deg"), reps, rest, rom)
+
+
+# ---- capture times must be finite and distinct (PR #15 review, direct consumers) ----
+
+@pytest.mark.parametrize("bad, msg", [(np.nan, "non-finite"), (np.inf, "non-finite"),
+                                      ("dup", "repeat the previous")])
+def test_bad_capture_times_raise(bad, msg):
+    frames, _, _, _ = _load("normal")
+    rest, rom = CALIB_V
+    f = frames.astype({"t_capture_ms": float})
+    f.loc[f.index[100], "t_capture_ms"] = f["t_capture_ms"].iloc[99] if bad == "dup" else bad
+    for call in (lambda: segment_reps(f, rom, rest, angle_col="theta_v_deg"),
+                 lambda: calibrate(f, angle_col="theta_v_deg")):
+        with pytest.raises(ValueError, match=msg):
+            call()

@@ -197,7 +197,8 @@ def test_export_calib_refuses_another_recording_or_role(frames, tmp_path):
     from neuroflow.segmentation.calib_manifest import export_calib_reps
     paths = _sidecars(tmp_path, frames)
     m = _calib_manifest(paths)
-    other = dict(m, source_files=[dict(f, sha256="0" * 64) for f in m["source_files"]])
+    other = dict(m, source_files=[dict(f, sha256="0" * 64, sha256_lf="1" * 64, sha256_crlf="2" * 64)
+                                  for f in m["source_files"]])
     out = _export(tmp_path, frames, paths)
     with pytest.raises(ValueError, match="sha256 differs"):
         export_calib_reps(other, out)
@@ -230,3 +231,55 @@ def test_manifest_side_refuses_the_other_arm(manifest, frames):
     check_manifest(dict(manifest, side="right"), frames, "theta_v_deg")
     with pytest.raises(ValueError, match="right arm, frames are \\['left'\\]"):
         check_manifest(dict(manifest, side="right"), frames.assign(side="left"), "theta_v_deg")
+
+
+def test_export_hash_accepts_line_ending_changes_only(frames, tmp_path):
+    """PR #18 review: B's sidecars are LF copies of CRLF originals."""
+    from neuroflow.segmentation.calib_manifest import export_calib_reps
+    paths = _sidecars(tmp_path, frames)
+    m = _calib_manifest(paths)
+    f0 = m["source_files"][0]
+    assert f0["sha256"] == f0["sha256_lf"] != f0["sha256_crlf"]          # copies are LF
+    crlf = tmp_path / "originals"
+    crlf.mkdir()
+    for p in paths:                                                       # the recorder's CRLF files
+        (crlf / p.name).write_bytes(p.read_bytes().replace(b"\n", b"\r\n"))
+    out = _export(tmp_path, frames, [crlf / p.name for p in paths])
+    reps, _ = export_calib_reps(m, out)                                   # accepted
+    assert (reps["block_role"] == "calib").all()
+    old = dict(m, source_files=[{"name": f["name"], "sha256": f["sha256"]}
+                                for f in m["source_files"]])
+    with pytest.raises(ValueError, match="sha256 differs"):              # raw hash only: refused
+        export_calib_reps(old, out)
+    edited = tmp_path / "edited"
+    edited.mkdir()
+    for p in paths:                                                       # one byte changed
+        (edited / p.name).write_bytes(p.read_bytes().replace(b"1.0", b"1.5", 1))
+    other = tmp_path / "other"
+    other.mkdir()
+    with pytest.raises(ValueError, match="also with LF or CRLF"):
+        export_calib_reps(m, _export(other, frames, [edited / p.name for p in paths]))
+
+
+def test_manifest_reps_use_the_manifest_angle_and_references(manifest, frames):
+    from neuroflow.segmentation.calib_manifest import manifest_reps
+    from neuroflow.segmentation.features import rep_features
+    from neuroflow.segmentation.segment import segment_reps
+    v2 = frames.assign(angle_col="theta_v_deg")
+    reps, warnings = manifest_reps(manifest, v2)
+    rest, rom = manifest["rest_ref"], manifest["rom_ref"]
+    want = rep_features(v2, segment_reps(v2, rom, rest), rest, rom,
+                        tilt_slope=manifest["tilt_slope"])
+    pd.testing.assert_frame_equal(reps, want)
+    assert warnings == []
+    with pytest.raises(ValueError, match="measured theta_ht_deg, not theta_v_deg"):
+        manifest_reps(manifest, frames.assign(angle_col="theta_ht_deg"))
+    with pytest.raises(ValueError, match="also being evaluated"):
+        manifest_reps(dict(manifest, source_blocks=["normal"]), v2)
+
+
+def test_calib_reps_take_the_manifest_side(frames, tmp_path):
+    from neuroflow.segmentation.calib_manifest import calib_reps
+    m = dict(_calib_manifest(_sidecars(tmp_path, frames)), side="right")
+    reps, _ = calib_reps(m, tmp_path)
+    assert (reps["side"] == "right").all()
