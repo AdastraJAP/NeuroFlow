@@ -419,12 +419,12 @@ def test_tilt_from_landmarks_matches_v4_formula_and_sign():
 # ---- reps schema v2 output (issue #14) ----
 
 def test_rep_features_v2_columns_and_tilt_nan():
-    from neuroflow.segmentation.features import FEATURE_COLUMNS
+    from neuroflow.segmentation.features import FEATURE_COLUMNS, QUALITY_COLUMNS
     from neuroflow.segmentation.segment import REP_COLUMNS
     frames = pd.read_parquet(os.path.join(FX, "mock_frames_normal.parquet"))
     rest, rom = CALIB[frames["subject_id"].iloc[0]]
     out = rep_features(frames, segment_reps(frames, rom, rest), rest, rom)
-    assert list(out.columns) == REP_COLUMNS + FEATURE_COLUMNS
+    assert list(out.columns) == REP_COLUMNS + FEATURE_COLUMNS + QUALITY_COLUMNS
     assert (out["schema_version"] == 2).all()
     assert out["max_shoulder_tilt_deg"].dtype == float
     assert out["max_shoulder_tilt_deg"].isna().all()           # no tilt data: NaN, not 0
@@ -469,3 +469,43 @@ def test_saved_tilt_refuses_mismatched_provenance():
         with_saved_tilt(frames, pd.concat([_prov(frames), _prov(frames).iloc[:1]]))
     with pytest.raises(ValueError, match="already have"):
         with_saved_tilt(frames.assign(shoulder_tilt_deg=0.0), _prov(frames))
+
+
+# ---- valid_frame_frac (issue #19) ----
+
+def test_valid_frame_frac_hand_example():
+    from neuroflow.segmentation.features import valid_frame_frac
+    t = np.arange(0, 1000, 100.0)                    # 10 frames, 0..900 ms
+    theta = np.array([1, 2, np.nan, 4, 5, np.nan, 7, 8, 9, 10], dtype=float)
+    assert valid_frame_frac(t, theta, 0, 900) == 0.8
+    assert valid_frame_frac(t, theta, 200, 500) == 0.5   # frames 200, 300, 400, 500; both ends inside
+    assert valid_frame_frac(t, theta, 600, 900) == 1.0
+
+
+def test_valid_frame_frac_unknown_is_nan_never_zero():
+    from neuroflow.segmentation.features import valid_frame_frac
+    t = np.arange(0, 1000, 100.0)
+    theta = np.full(10, np.nan)
+    assert valid_frame_frac(t, theta, 0, 900) == 0.0       # all frames captured, none measured
+    assert np.isnan(valid_frame_frac(t, theta, np.nan, 900))
+    assert np.isnan(valid_frame_frac(t, theta, 0, np.nan))
+    assert np.isnan(valid_frame_frac(t, theta, 950, 990))  # no frame inside
+
+
+def test_valid_frame_frac_in_reps_counts_short_dropouts():
+    from neuroflow.segmentation.features import rep_features
+    from neuroflow.segmentation.segment import calibrate
+    frames = pd.read_parquet(os.path.join(FX, "mock_frames_normal.parquet"))
+    rest, rom = calibrate(frames, angle_col="theta_v_deg")
+    reps = segment_reps(frames, rom, rest, angle_col="theta_v_deg")
+    clean = rep_features(frames, reps, rest, rom)
+    assert ((clean["valid_frame_frac"] > 0.95) | clean["valid_frame_frac"].isna()).all()
+    r = clean.dropna(subset=["t_start_ms", "t_end_ms"]).iloc[1]
+    inside = frames.index[(frames["t_capture_ms"] >= r["t_start_ms"])
+                          & (frames["t_capture_ms"] <= r["t_end_ms"])]
+    holes = frames.copy()
+    holes.loc[inside[::5], "theta_v_deg"] = np.nan          # every 5th frame: short dropouts
+    out = rep_features(holes, reps, rest, rom)
+    got = out.loc[out["rep_id"] == r["rep_id"], "valid_frame_frac"].item()
+    want = clean.loc[clean["rep_id"] == r["rep_id"], "valid_frame_frac"].item() - len(inside[::5]) / len(inside)
+    assert abs(got - want) < 1e-12

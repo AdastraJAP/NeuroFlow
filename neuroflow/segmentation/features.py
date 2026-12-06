@@ -63,6 +63,8 @@ from neuroflow.segmentation.segment import angle_signal, reps_angle_col, smooth
 FEATURE_COLUMNS = ["time_to_peak_ratio", "rom_peak_deg", "rom_rel_personal", "sparc",
                    "max_trunk_lean_deg", "min_elbow_deg", "max_hike_ratio",
                    "max_shoulder_tilt_deg", "max_shoulder_tilt_excess_deg"]
+# Tracking quality, not movement (issue #19): rep_features adds it after the features.
+QUALITY_COLUMNS = ["valid_frame_frac"]
 
 SPARC_PADLEVEL = 4
 SPARC_FC_HZ = 10.0
@@ -147,6 +149,29 @@ def rep_speed(t_ms, theta_s, t_start_ms, t_end_ms):
         return None, None
     theta_u = np.interp(t_u, t_ms, theta_s)
     return np.abs(np.gradient(theta_u, dt / 1000.0)), 1000.0 / dt
+
+
+# ---- tracking quality (issue #19) ----
+
+def valid_frame_frac(t_ms, theta, t_start_ms, t_end_ms):
+    """
+    Share of a rep's captured frames whose elevation angle was measured:
+        denominator  every frame (row of frames.parquet, detected or not) with
+                     t_start_ms <= t_capture_ms <= t_end_ms
+        valid        the raw angle_col value is not NaN (frames v2: NaN when V4's
+                     usable = 0), before smoothing, the same signal as the gap rule
+    NaN (unknown, never 0) when a boundary is unknown or no frame lies inside.
+    Counts frames, not time: a frame the camera never delivered has no row, so it
+    is not counted; a stall longer than MAX_GAP_S already drops the rep.
+    Tracking completeness only, not measurement confidence (frame_conf, #18).
+    """
+    if np.isnan(t_start_ms) or np.isnan(t_end_ms):
+        return np.nan
+    t_ms = np.asarray(t_ms, dtype=float)
+    inside = np.asarray(theta, dtype=float)[(t_ms >= t_start_ms) & (t_ms <= t_end_ms)]
+    if len(inside) == 0:
+        return np.nan
+    return float(np.mean(~np.isnan(inside)))
 
 
 # ---- 5. compensation (B7) ----
@@ -399,6 +424,10 @@ def rep_features(frames, reps, rest_ref, rom_ref, angle_col=None, tilt_slope=Non
                 rest_corrected_tilt(t, tilt, tilt_s, r["t_start_ms"], r["t_end_ms"], pe,
                                     theta, theta_s, k)
                 for (_, r), pe in zip(out.iterrows(), prev_end)]
+
+    # tracking quality (issue #19), after the features: QUALITY_COLUMNS
+    out["valid_frame_frac"] = [valid_frame_frac(t, theta, r["t_start_ms"], r["t_end_ms"])
+                               for _, r in out.iterrows()]
     return out
 
 
