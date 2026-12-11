@@ -60,11 +60,16 @@ def _sha256(path):
     return h.hexdigest()
 
 
-# Hash policy (PR #18 review): B's sidecars are LF copies of the recorder's CRLF
-# files, so their raw hashes differ from the export manifest's. Each source file
-# keeps three hashes: as read, with every line ending made LF, and made CRLF. A
-# recording is accepted as the same source only if its raw hash is one of these,
-# i.e. it differs from B's copy by line endings alone; any other byte change fails.
+# Hash policy (PR #18 review, PR #20 review): every calibration source must have a
+# recorded hash; a source without one is refused, never let through unchecked.
+# B's sidecars are LF copies of the recorder's CRLF files, so their raw hashes differ
+# from the export manifest's. Each source file keeps three hashes: as read (sha256),
+# with every line ending made LF, and made CRLF.
+#   B's own copy (calib_blocks, sidecars)      raw bytes must match sha256 exactly
+#   the recorder's original (export_calib_*)   raw bytes must match one of the three,
+#                                              i.e. differ from B's copy by line
+#                                              endings alone
+# Any other byte change fails.
 HASH_KEYS = ("sha256", "sha256_lf", "sha256_crlf")
 
 
@@ -78,24 +83,50 @@ def _hashes(path):
             "sha256_crlf": hashlib.sha256(lf.replace(b"\n", b"\r\n")).hexdigest()}
 
 
-def read_sidecar(path, angle_col="theta_v_deg"):
-    """One V4 practice sidecar (one JSON object per frame): t_capture_ms, the
-    elevation angle and shoulder_tilt_deg. Frames marked not usable get NaN."""
-    rows = [json.loads(line) for line in open(path)]
+# V4's saved arm_elevation_deg is the shoulder-to-elbow angle against the downward
+# image vertical (Adastra, #18), i.e. theta_v_deg. It is never relabelled.
+V4_ANGLE_COL = "theta_v_deg"
+V4_ANGLE_DEFINITION = "shoulder_to_elbow_vs_downward_image_vertical"
+
+
+def read_sidecar(path, angle_col=V4_ANGLE_COL):
+    """
+    One V4 sidecar (one JSON object per frame): frame_idx, t_capture_ms, the
+    elevation angle and shoulder_tilt_deg. Frames marked not usable get NaN.
+    frame_idx is the sidecar's own "frame" number, kept as recorded (never
+    renumbered): every row needs one, as a whole number, strictly increasing.
+    The angle is V4's arm_elevation_deg, so angle_col must be theta_v_deg; a row
+    that records another angle_definition raises (PR #20 review).
+    """
+    if angle_col != V4_ANGLE_COL:
+        raise ValueError(f"V4 sidecars measure {V4_ANGLE_COL} ({V4_ANGLE_DEFINITION}); "
+                         f"they can't be read as {angle_col!r}")
+    rows = [json.loads(line) for line in open(path) if line.strip()]
+    defs = sorted({str(r["angle_definition"]) for r in rows if r.get("angle_definition") is not None})
+    if defs and defs != [V4_ANGLE_DEFINITION]:
+        raise ValueError(f"{path}: angle_definition {defs}, expected {V4_ANGLE_DEFINITION}")
+    frame = [r.get("frame") for r in rows]
+    if any(type(f) is not int for f in frame):
+        raise ValueError(f"{path}: every row needs an integer 'frame' number")
+    if any(b <= a for a, b in zip(frame, frame[1:])):
+        raise ValueError(f"{path}: 'frame' numbers must be strictly increasing (repeated or out of order)")
     ok = [bool(r.get("usable")) for r in rows]
     return pd.DataFrame({
+        "frame_idx": np.asarray(frame, dtype="int64"),
         "t_capture_ms": [float(r["timestamp_ms"]) for r in rows],
         angle_col: [r["arm_elevation_deg"] if u else np.nan for r, u in zip(rows, ok)],
         TILT_COL: [r.get(TILT_COL, np.nan) if u else np.nan for r, u in zip(rows, ok)],
     }).astype({angle_col: float, TILT_COL: float})
 
 
-def practice_frames(paths, angle_col="theta_v_deg"):
+def practice_frames(paths, angle_col=V4_ANGLE_COL):
     """Adastra's V4 practice sidecars joined into one calibration block
-    (t_capture_ms, the angle and shoulder_tilt_deg), with GAP_MS between clips."""
+    (t_capture_ms, the angle and shoulder_tilt_deg), with GAP_MS between clips.
+    Only for calibrate(): the joined table is not one source block, so it drops
+    the clips' frame numbers rather than mix them."""
     parts, off = [], 0.0
     for p in paths:
-        f = read_sidecar(p, angle_col)
+        f = read_sidecar(p, angle_col).drop(columns="frame_idx")
         f["t_capture_ms"] += off
         parts.append(f)
         off = f["t_capture_ms"].max() + GAP_MS
@@ -109,23 +140,27 @@ def calib_blocks(m, folder, condition="normal", level="unspecified", block_role=
     The manifest's source clips as frames blocks, one per source block, read from
     folder/<block>.jsonl. block_role is the clips' recorded role (sidecars don't
     carry it; G1's complete_07-09 are "practice", Adastra, PR #18); the reps get
-    is_calib = True from the manifest instead of a rewritten role. A sidecar whose sha256 no
-    longer matches the manifest raises, so the reps come from exactly the clips
-    rest_ref / rom_ref were made on. session_id is the manifest's (may be null);
+    is_calib = True from the manifest instead of a rewritten role. Every sidecar
+    needs a recorded sha256 in the manifest that its bytes match exactly (B's own
+    copy, see the hash policy); a missing or different hash raises, so the reps come
+    from exactly the clips rest_ref / rom_ref were made on. frame_idx is the
+    sidecar's own frame number (read_sidecar). session_id is the manifest's (may be null);
     side is the manifest's arm, missing if it records none (sidecar rows of
     schema-3 recordings have no arm).
     """
     if block_role not in ("calib", "practice"):
         raise ValueError(f"calibration clips must be recorded as calib or practice, not {block_role!r}")
-    hashes = {f["name"]: f["sha256"] for f in m.get("source_files", [])}
+    hashes = {f["name"]: f.get("sha256") for f in m.get("source_files", [])}
     blocks = []
     for b in m["source_blocks"]:
         path = os.path.join(folder, f"{b}.jsonl")
         want = hashes.get(os.path.basename(path))
-        if want is not None and _sha256(path) != want:
+        if not want:
+            raise ValueError(f"{path}: the calibration manifest records no sha256 for it; "
+                             "a source without a hash is never accepted")
+        if _sha256(path) != want:
             raise ValueError(f"{path}: sha256 differs from the calibration manifest")
         f = read_sidecar(path, m["angle_col"])
-        f.insert(0, "frame_idx", np.arange(len(f)))
         blocks.append(f.assign(subject_id=m["subject_id"], session_id=m["session_id"],
                                block_id=b, block_role=block_role, condition=condition,
                                level=level, side=m.get("side") or np.nan))
@@ -201,7 +236,14 @@ def export_calib_blocks(m, frames, export):
         if len(found) != 1:
             raise ValueError(f"calibration block {b}: {len(found)} matching clips in the export")
         clip = found[0]
-        if b in hashes and clip["sources"]["live_pose.jsonl"]["sha256"] not in hashes[b]:
+        if not hashes.get(b):
+            raise ValueError(f"calibration block {b}: the calibration manifest records no hash "
+                             "for it; a source without a hash is never accepted")
+        got = clip.get("sources", {}).get("live_pose.jsonl", {}).get("sha256")
+        if not got:
+            raise ValueError(f"calibration block {b}: the export manifest records no sha256 "
+                             "for its live_pose.jsonl")
+        if got not in hashes[b]:
             raise ValueError(f"calibration block {b}: the exported recording's sha256 differs "
                              "from the calibration manifest (also with LF or CRLF line endings)")
         f = frames[frames["block_id"].astype(str) == clip["block_id"]]

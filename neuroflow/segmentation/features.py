@@ -160,18 +160,21 @@ def valid_frame_frac(t_ms, theta, t_start_ms, t_end_ms):
                      t_start_ms <= t_capture_ms <= t_end_ms
         valid        the raw angle_col value is not NaN (frames v2: NaN when V4's
                      usable = 0), before smoothing, the same signal as the gap rule
-    NaN (unknown, never 0) when a boundary is unknown or no frame lies inside.
+    NaN (unknown, never 0) when a boundary is unknown or no frame lies inside; an
+    infinite boundary raises. A non-finite angle (NaN or inf) counts as not measured.
     Counts frames, not time: a frame the camera never delivered has no row, so it
     is not counted; a stall longer than MAX_GAP_S already drops the rep.
     Tracking completeness only, not measurement confidence (frame_conf, #18).
     """
     if np.isnan(t_start_ms) or np.isnan(t_end_ms):
         return np.nan
+    if np.isinf(t_start_ms) or np.isinf(t_end_ms):
+        raise ValueError(f"rep boundary is infinite ({t_start_ms}, {t_end_ms})")
     t_ms = np.asarray(t_ms, dtype=float)
     inside = np.asarray(theta, dtype=float)[(t_ms >= t_start_ms) & (t_ms <= t_end_ms)]
     if len(inside) == 0:
         return np.nan
-    return float(np.mean(~np.isnan(inside)))
+    return float(np.mean(np.isfinite(inside)))
 
 
 # ---- 5. compensation (B7) ----

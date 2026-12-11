@@ -509,3 +509,14 @@ def test_valid_frame_frac_in_reps_counts_short_dropouts():
     got = out.loc[out["rep_id"] == r["rep_id"], "valid_frame_frac"].item()
     want = clean.loc[clean["rep_id"] == r["rep_id"], "valid_frame_frac"].item() - len(inside[::5]) / len(inside)
     assert abs(got - want) < 1e-12
+
+
+def test_valid_frame_frac_non_finite_inputs():
+    """PR #20 review: infinite boundaries raise; an infinite angle is not measured."""
+    from neuroflow.segmentation.features import valid_frame_frac
+    t = np.arange(0, 1000, 100.0)
+    theta = np.r_[np.inf, -np.inf, np.ones(8)]
+    assert valid_frame_frac(t, theta, 0, 900) == 0.8
+    for a, b in ((-np.inf, 900), (0, np.inf)):
+        with pytest.raises(ValueError, match="infinite"):
+            valid_frame_frac(t, theta, a, b)
