@@ -391,3 +391,7 @@ Rep counts are right. Slow is about 1.9× normal, and rom_cap reaches about half
 | 2026-11-27 | Gap length measured on real timestamps (valid sample to valid sample); a capture-time jump counts as a gap; calibration needs ≥ 3 fully measured reps (PR #15 review) |
 | 2026-11-27 | Elevation-corrected tilt is a new column `max_shoulder_tilt_excess_deg`; `max_shoulder_tilt_deg` keeps the rest-corrected definition (PR #15 review) |
 | 2026-11-29 | Frames v2 (PR #18) keeps original recording roles: practice clips stay `practice` in frames; B sets `calib` on calibration reps only, from the calibration manifest |
+| 2026-11-30 | Reps keep the recorded `block_role`; calibration use is a separate `is_calib` column (True from the calibration manifest, else role == calib, null for v1 frames), agreed with 7willA on #18. Replaces the 2026-11-27 decision to set `calib` on reps |
+| 2026-11-30 | Calibration-source hash policy: manifest keeps raw, LF and CRLF hashes; B's copy must match raw exactly, the recorder's original may differ by line endings only. 2026-12-08: a missing hash is refused (PR #20 review) |
+| 2026-12-06 | `valid_frame_frac` (issue #19): frame-count share of a rep's captured frames with a measured angle; NaN for unknown boundaries, never 0 |
+| 2026-12-08 | V4 sidecars are read only as `theta_v_deg` and keep their own frame numbers (PR #20 review) |
