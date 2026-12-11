@@ -78,9 +78,9 @@ def test_practice_sidecars_are_joined_with_gaps(tmp_path):
     paths = []
     for i in range(2):
         p = tmp_path / f"complete_0{i}.jsonl"
-        rows = [{"timestamp_ms": 40 * k, "arm_elevation_deg": 10.0 + k, "usable": int(k != 1)}
-                for k in range(3)]
-        p.write_text("\n".join(json.dumps(r) for r in rows))
+        rows = [{"frame": k, "timestamp_ms": 40 * k, "arm_elevation_deg": 10.0 + k,
+                 "usable": int(k != 1)} for k in range(3)]
+        p.write_bytes("\n".join(json.dumps(r) for r in rows).encode())   # LF on every OS
         paths.append(p)
     f = practice_frames(paths)
     assert list(f["t_capture_ms"]) == [0, 40, 80, 1080, 1120, 1160]
@@ -95,3 +95,292 @@ def test_unrecorded_session_is_null_and_warns(manifest, frames, tmp_path):
     assert back["session_id"] is None
     _, _, warnings = check_manifest(back, frames, "theta_v_deg")
     assert len(warnings) == 1 and "not recorded" in warnings[0] and "no session ID" in warnings[0]
+
+
+# ---- calibration reps: recorded role kept, is_calib True (reps schema v2, #14 / PR #18) ----
+
+def _sidecars(tmp_path, frames, blocks=("complete_07", "complete_08")):
+    """Write mock normal frames as V4 practice sidecars, one per block. Written as
+    explicit LF bytes (as B's copies are), so the hashes are the same on every OS
+    (PR #20 review: write_text gives CRLF on Windows)."""
+    paths = []
+    for b in blocks:
+        p = tmp_path / f"{b}.jsonl"
+        rows = [{"frame": int(i), "timestamp_ms": t, "arm_elevation_deg": th,
+                 "shoulder_tilt_deg": 1.0, "usable": int(np.isfinite(th))}
+                for i, t, th in zip(frames["frame_idx"], frames["t_capture_ms"],
+                                    frames["theta_v_deg"])]
+        p.write_bytes("\n".join(json.dumps(r) for r in rows).encode())
+        paths.append(p)
+    return paths
+
+
+def _calib_manifest(paths, session=None):
+    from neuroflow.segmentation.calib_manifest import practice_frames
+    blocks = [os.path.splitext(os.path.basename(p))[0] for p in paths]
+    return make_manifest(practice_frames(paths), "theta_v_deg", "P001", session,
+                         source="practice sidecars", source_blocks=blocks, source_files=paths)
+
+
+def test_calib_reps_carry_role_and_manifest_references(frames, tmp_path):
+    from neuroflow.segmentation.calib_manifest import calib_reps
+    paths = _sidecars(tmp_path, frames)
+    m = _calib_manifest(paths)
+    reps, blocks = calib_reps(m, tmp_path)
+    assert len(blocks) == 2 and len(reps) > 0
+    assert (reps["block_role"] == "practice").all() and reps["is_calib"].all()
+    assert (reps["angle_col"] == "theta_v_deg").all()
+    assert reps["session_id"].isna().all() and reps["side"].isna().all()
+    assert set(reps["block_id"]) == {"complete_07", "complete_08"}
+    assert reps["rep_id"].is_unique and reps["rep_id"].str.startswith("P001_NA_").all()
+    assert reps["duration_s"].notna().any()
+    assert reps["max_shoulder_tilt_deg"].notna().any()     # sidecars carry the tilt
+    assert reps["max_shoulder_tilt_excess_deg"].notna().any()   # manifest has a tilt_slope
+
+
+def test_calib_reps_refuse_a_changed_sidecar(frames, tmp_path):
+    from neuroflow.segmentation.calib_manifest import calib_reps
+    paths = _sidecars(tmp_path, frames)
+    m = _calib_manifest(paths)
+    with open(paths[0], "ab") as f:
+        f.write(("\n" + json.dumps({"frame": 10**6, "timestamp_ms": 1e9,
+                                    "arm_elevation_deg": 10.0, "usable": 1})).encode())
+    with pytest.raises(ValueError, match="sha256"):
+        calib_reps(m, tmp_path)
+
+
+# ---- calibration reps from a frames v2 export (Adastra's export_v4_v2, PR #18) ----
+
+def _export(tmp_path, frames, paths, role="practice", side="right", schema=2):
+    """A minimal export_v4_v2 output folder: the practice sidecars' frames as v2
+    frames (original role kept), provenance with the saved tilt, and manifest.json
+    with each recording's live_pose sha256."""
+    from neuroflow.segmentation.calib_manifest import _sha256
+    out = tmp_path / "export"
+    out.mkdir()
+    blocks, prov, clips = [], [], []
+    for p in paths:
+        b = os.path.splitext(os.path.basename(p))[0]
+        f = frames.assign(schema_version=schema, subject_id="P001", session_id=None, block_id=b,
+                          side=side, block_role=role, angle_col="theta_v_deg",
+                          theta_ht_deg=np.nan)
+        blocks.append(f)
+        prov.append(pd.DataFrame({"block_id": b, "frame_idx": f["frame_idx"],
+                                  "t_capture_ms": f["t_capture_ms"], "source_usable": True,
+                                  "source_status": "ok", "shoulder_tilt_deg": 1.0}))
+        clips.append({"clip_id": b, "block_id": b, "side": side, "block_role": role,
+                      "sources": {"live_pose.jsonl": {"path": f"{b}.live_pose.jsonl",
+                                                      "sha256": _sha256(p)}}})
+    pd.concat(blocks, ignore_index=True).astype({"session_id": "string"}).to_parquet(
+        out / "frames.parquet", index=False)
+    pd.concat(prov, ignore_index=True).to_parquet(out / "frame_provenance.parquet", index=False)
+    (out / "manifest.json").write_text(json.dumps({
+        "schema_version": schema, "frames_parquet": "frames.parquet",
+        "provenance_parquet": "frame_provenance.parquet", "clips": clips}))
+    return out
+
+
+def test_export_calib_reps_match_sidecar_reps(frames, tmp_path):
+    from neuroflow.segmentation.calib_manifest import calib_reps, export_calib_reps, load_export
+    paths = _sidecars(tmp_path, frames)
+    m = _calib_manifest(paths)
+    out = _export(tmp_path, frames, paths)
+    reps, blocks = export_calib_reps(m, out)
+    old, _ = calib_reps(m, tmp_path)
+    assert (reps["block_role"] == "practice").all() and reps["is_calib"].all()
+    assert (reps["side"] == "right").all() and reps["session_id"].isna().all()
+    assert reps["rep_id"].tolist() == old["rep_id"].tolist()
+    for col in ("t_start_ms", "t_end_ms", "max_shoulder_tilt_deg", "max_shoulder_tilt_excess_deg"):
+        np.testing.assert_allclose(reps[col], old[col], equal_nan=True)
+    stored, _ = load_export(out)                               # the export itself is untouched
+    assert (stored["block_role"] == "practice").all()
+    assert all((b["block_role"] == "practice").all() for b in blocks)
+
+
+def test_export_calib_refuses_another_recording_or_role(frames, tmp_path):
+    from neuroflow.segmentation.calib_manifest import export_calib_reps
+    paths = _sidecars(tmp_path, frames)
+    m = _calib_manifest(paths)
+    other = dict(m, source_files=[dict(f, sha256="0" * 64, sha256_lf="1" * 64, sha256_crlf="2" * 64)
+                                  for f in m["source_files"]])
+    out = _export(tmp_path, frames, paths)
+    with pytest.raises(ValueError, match="sha256 differs"):
+        export_calib_reps(other, out)
+    with pytest.raises(ValueError, match="0 matching clips"):
+        export_calib_reps(dict(m, source_blocks=["complete_99"]), out)
+    with pytest.raises(ValueError, match="side differs"):
+        export_calib_reps(dict(m, side="left"), out)
+    with pytest.raises(ValueError, match="not subject"):
+        export_calib_reps(dict(m, subject_id="P002"), out)
+    with pytest.raises(ValueError, match="made on|measured"):
+        export_calib_reps(dict(m, angle_col="theta_ht_deg"), out)
+
+
+def test_export_calib_refuses_a_test_clip(frames, tmp_path):
+    from neuroflow.segmentation.calib_manifest import export_calib_reps
+    paths = _sidecars(tmp_path, frames)
+    with pytest.raises(ValueError, match="recorded as \\['test'\\]"):
+        export_calib_reps(_calib_manifest(paths), _export(tmp_path, frames, paths, role="test"))
+
+
+def test_load_export_refuses_schema_1(frames, tmp_path):
+    from neuroflow.segmentation.calib_manifest import load_export
+    paths = _sidecars(tmp_path, frames)
+    with pytest.raises(ValueError, match="schema_version 1"):
+        load_export(_export(tmp_path, frames, paths, schema=1))
+
+
+def test_manifest_side_refuses_the_other_arm(manifest, frames):
+    assert make_manifest.__defaults__[-1] is None and manifest["side"] is None
+    check_manifest(dict(manifest, side="right"), frames, "theta_v_deg")
+    with pytest.raises(ValueError, match="right arm, frames are \\['left'\\]"):
+        check_manifest(dict(manifest, side="right"), frames.assign(side="left"), "theta_v_deg")
+
+
+def test_export_hash_accepts_line_ending_changes_only(frames, tmp_path):
+    """PR #18 review: B's sidecars are LF copies of CRLF originals."""
+    from neuroflow.segmentation.calib_manifest import export_calib_reps
+    paths = _sidecars(tmp_path, frames)
+    m = _calib_manifest(paths)
+    f0 = m["source_files"][0]
+    assert f0["sha256"] == f0["sha256_lf"] != f0["sha256_crlf"]          # copies are LF
+    crlf = tmp_path / "originals"
+    crlf.mkdir()
+    for p in paths:                                                       # the recorder's CRLF files
+        (crlf / p.name).write_bytes(p.read_bytes().replace(b"\n", b"\r\n"))
+    out = _export(tmp_path, frames, [crlf / p.name for p in paths])
+    reps, _ = export_calib_reps(m, out)                                   # accepted
+    assert reps["is_calib"].all()
+    old = dict(m, source_files=[{"name": f["name"], "sha256": f["sha256"]}
+                                for f in m["source_files"]])
+    with pytest.raises(ValueError, match="sha256 differs"):              # raw hash only: refused
+        export_calib_reps(old, out)
+    edited = tmp_path / "edited"
+    edited.mkdir()
+    for p in paths:                                                       # one byte changed
+        (edited / p.name).write_bytes(p.read_bytes().replace(b"1.0", b"1.5", 1))
+    other = tmp_path / "other"
+    other.mkdir()
+    with pytest.raises(ValueError, match="also with LF or CRLF"):
+        export_calib_reps(m, _export(other, frames, [edited / p.name for p in paths]))
+
+
+def test_manifest_reps_use_the_manifest_angle_and_references(manifest, frames):
+    from neuroflow.segmentation.calib_manifest import manifest_reps
+    from neuroflow.segmentation.features import rep_features
+    from neuroflow.segmentation.segment import segment_reps
+    v2 = frames.assign(angle_col="theta_v_deg")
+    reps, warnings = manifest_reps(manifest, v2)
+    rest, rom = manifest["rest_ref"], manifest["rom_ref"]
+    want = rep_features(v2, segment_reps(v2, rom, rest), rest, rom,
+                        tilt_slope=manifest["tilt_slope"])
+    pd.testing.assert_frame_equal(reps, want)
+    assert warnings == []
+    with pytest.raises(ValueError, match="measured theta_ht_deg, not theta_v_deg"):
+        manifest_reps(manifest, frames.assign(angle_col="theta_ht_deg"))
+    with pytest.raises(ValueError, match="also being evaluated"):
+        manifest_reps(dict(manifest, source_blocks=["normal"]), v2)
+
+
+def test_calib_reps_take_the_manifest_side(frames, tmp_path):
+    from neuroflow.segmentation.calib_manifest import calib_reps
+    m = dict(_calib_manifest(_sidecars(tmp_path, frames)), side="right")
+    reps, _ = calib_reps(m, tmp_path)
+    assert (reps["side"] == "right").all()
+
+
+def test_calib_reps_keep_a_dedicated_calib_role(frames, tmp_path):
+    from neuroflow.segmentation.calib_manifest import calib_reps, export_calib_reps
+    paths = _sidecars(tmp_path, frames)
+    m = _calib_manifest(paths)
+    reps, _ = export_calib_reps(m, _export(tmp_path, frames, paths, role="calib"))
+    assert (reps["block_role"] == "calib").all() and reps["is_calib"].all()
+    with pytest.raises(ValueError, match="calib or practice, not 'test'"):
+        calib_reps(m, tmp_path, block_role="test")
+
+
+# ---- PR #20 review (Adastra): provenance regressions ----
+
+def _sidecar(path, rows):
+    path.write_bytes("\n".join(json.dumps(r) for r in rows).encode())
+    return path
+
+
+def test_calibration_sources_need_a_recorded_hash(frames, tmp_path):
+    """1. A source without a recorded hash is refused, in both paths."""
+    from neuroflow.segmentation.calib_manifest import calib_reps, export_calib_reps
+    paths = _sidecars(tmp_path, frames)
+    m = _calib_manifest(paths)
+    out = _export(tmp_path, frames, paths)
+    for bad in (dict(m, source_files=[]), {k: v for k, v in m.items() if k != "source_files"},
+                dict(m, source_files=m["source_files"][1:])):          # one block unhashed
+        with pytest.raises(ValueError, match="no sha256|no hash"):
+            calib_reps(bad, tmp_path)
+        with pytest.raises(ValueError, match="no hash"):
+            export_calib_reps(bad, out)
+
+
+def test_sidecar_copy_must_match_its_raw_hash(frames, tmp_path):
+    """1. B's own copy: raw bytes only. A CRLF copy of an LF-hashed sidecar is refused
+    here (it would be accepted only as the recorder's original, via the export)."""
+    from neuroflow.segmentation.calib_manifest import calib_reps
+    paths = _sidecars(tmp_path, frames)
+    m = _calib_manifest(paths)
+    paths[0].write_bytes(paths[0].read_bytes().replace(b"\n", b"\r\n"))
+    with pytest.raises(ValueError, match="sha256 differs"):
+        calib_reps(m, tmp_path)
+
+
+def test_export_needs_a_recorded_source_hash(frames, tmp_path):
+    from neuroflow.segmentation.calib_manifest import export_calib_reps
+    paths = _sidecars(tmp_path, frames)
+    m = _calib_manifest(paths)
+    out = _export(tmp_path, frames, paths)
+    exp = json.loads((out / "manifest.json").read_text())
+    del exp["clips"][0]["sources"]["live_pose.jsonl"]["sha256"]
+    (out / "manifest.json").write_text(json.dumps(exp))
+    with pytest.raises(ValueError, match="export manifest records no sha256"):
+        export_calib_reps(m, out)
+
+
+def test_sidecar_angle_is_never_relabelled(tmp_path):
+    """2. V4's arm_elevation_deg is theta_v_deg; another tag or definition raises."""
+    from neuroflow.segmentation.calib_manifest import calib_reps, read_sidecar
+    p = _sidecar(tmp_path / "a.jsonl", [{"frame": 0, "timestamp_ms": 0, "arm_elevation_deg": 20.0,
+                                         "usable": 1}])
+    assert read_sidecar(p)["theta_v_deg"].tolist() == [20.0]
+    with pytest.raises(ValueError, match="can't be read as 'theta_ht_deg'"):
+        read_sidecar(p, "theta_ht_deg")
+    with pytest.raises(ValueError, match="can't be read as 'theta_ht_deg'"):
+        practice_frames([p], "theta_ht_deg")
+    other = _sidecar(tmp_path / "b.jsonl", [{"frame": 0, "timestamp_ms": 0, "arm_elevation_deg": 20.0,
+                                             "usable": 1, "angle_definition": "arm_vs_trunk"}])
+    with pytest.raises(ValueError, match="angle_definition"):
+        read_sidecar(other)
+    m = {"angle_col": "theta_ht_deg", "rest_ref": 10.0, "rom_ref": 80.0, "subject_id": "P001",
+         "session_id": None, "source_blocks": ["a"],
+         "source_files": [{"name": "a.jsonl", "sha256": __import__("hashlib").sha256(
+             p.read_bytes()).hexdigest()}]}
+    with pytest.raises(ValueError, match="can't be read as 'theta_ht_deg'"):
+        calib_reps(m, tmp_path)
+
+
+def test_sidecar_frame_numbers_are_kept_and_checked(tmp_path):
+    """5. The sidecar's own frame numbers (10, 12) are kept, never renumbered to 0, 1."""
+    from neuroflow.segmentation.calib_manifest import read_sidecar
+    row = lambda f, t: {"frame": f, "timestamp_ms": t, "arm_elevation_deg": 20.0, "usable": 1}  # noqa: E731
+    p = _sidecar(tmp_path / "a.jsonl", [row(10, 0), row(12, 66)])
+    assert read_sidecar(p)["frame_idx"].tolist() == [10, 12]
+    for rows, why in (([row(10, 0), row(10, 33)], "strictly increasing"),
+                      ([row(12, 0), row(10, 33)], "strictly increasing"),
+                      ([row(10, 0), {k: v for k, v in row(11, 33).items() if k != "frame"}], "integer"),
+                      ([row(10, 0), row(11.0, 33)], "integer")):
+        with pytest.raises(ValueError, match=why):
+            read_sidecar(_sidecar(tmp_path / "bad.jsonl", rows))
+
+
+def test_calib_blocks_carry_the_sidecar_frame_numbers(frames, tmp_path):
+    from neuroflow.segmentation.calib_manifest import calib_blocks
+    paths = _sidecars(tmp_path, frames)
+    blocks = calib_blocks(_calib_manifest(paths), tmp_path)
+    assert all(b["frame_idx"].tolist() == frames["frame_idx"].tolist() for b in blocks)
