@@ -18,14 +18,17 @@ references travel in a small JSON manifest instead:
      "side": "left" | "right"}                    optional: the calibrated arm (A5);
                                                   missing/null on G1 (sidecars have no arm)
 
-check_manifest(m, frames, angle_col) is the only way B8 gets the numbers. It
-raises when:
+check_manifest(m, frames, angle_col, source) is the only way B8 gets the numbers.
+source is the folder with the calibration recordings themselves (the sidecars, or
+a frames v2 export). It raises when:
   - the manifest's angle_col differs from the angle being segmented,
   - the subject differs from the frames' subject,
   - a source block is one of the blocks being evaluated (test clips stay held out),
   - the values are not finite or rom_ref <= 0,
   - the manifest records a side and the frames are of the other arm (A5: each
-    arm has its own calibration).
+    arm has its own calibration),
+  - a source block has no recorded hash, or its recording in source is missing or
+    has another hash (verify_sources; PR #20 re-review).
 A different session only warns (and is reported): on G1 the calibration comes
 from separate practice clips, so a same-session calibration isn't possible yet.
 session_id may be null when the source has no session ID (G1 practice clips);
@@ -272,17 +275,40 @@ def export_calib_reps(m, folder):
     return _reps_of_blocks(m, export_calib_blocks(m, frames, export))
 
 
-def manifest_reps(m, frames):
+def verify_sources(m, source):
+    """
+    Check the manifest's source blocks against the recordings in the folder source,
+    before rest_ref / rom_ref are used (PR #20 re-review). source is either
+      - a frames v2 export (it has a manifest.json): export_calib_blocks' checks, or
+      - the folder with B's sidecars, <block>.jsonl: calib_blocks' checks.
+    Every source block needs a recorded hash that matches its recording; anything
+    missing or different raises. Returns the block_ids of the verified blocks (in
+    an export they can differ from the names in source_blocks, which may be clip_ids).
+    """
+    if not source:
+        raise ValueError("the calibration sources are needed to verify the manifest: give the "
+                         "folder with the sidecars or the frames v2 export")
+    if not m["source_blocks"]:
+        raise ValueError("the calibration manifest names no source blocks")
+    if os.path.exists(os.path.join(source, "manifest.json")):
+        blocks = export_calib_blocks(m, *load_export(source))
+    else:
+        blocks = calib_blocks(m, source)
+    return [str(f["block_id"].iloc[0]) for f in blocks]
+
+
+def manifest_reps(m, frames, source):
     """
     Reps for evaluation through the calibration manifest (PR #15 review: the
     references are only used with the angle they were made on). For frames of
     one subject: the angle is the frames' own (frames_angle_col, which raises if
     it isn't the manifest's), check_manifest() checks subject, side, held-out
-    source blocks and values, then each block is segmented and featurised with
+    source blocks, values and the calibration recordings in the folder source
+    (verify_sources), then each block is segmented and featurised with
     the manifest's rest_ref / rom_ref / tilt_slope. Returns (reps, warnings).
     """
     angle = frames_angle_col(frames, m["angle_col"])
-    rest, rom, warnings = check_manifest(m, frames, angle)
+    rest, rom, warnings = check_manifest(m, frames, angle, source)
     reps = [rep_features(f, segment_reps(f, rom, rest, angle_col=angle), rest, rom,
                          tilt_slope=m.get("tilt_slope"))
             for _, f in frames.groupby("block_id", sort=True)]
@@ -332,8 +358,10 @@ def load_manifest(path):
     return m
 
 
-def check_manifest(m, frames, angle_col):
-    """(rest_ref, rom_ref, warnings) if the manifest fits these frames and angle; raises otherwise."""
+def check_manifest(m, frames, angle_col, source):
+    """(rest_ref, rom_ref, warnings) if the manifest fits these frames and angle and its
+    calibration recordings, in the folder source, match their hashes (verify_sources);
+    raises otherwise."""
     if m["angle_col"] not in ANGLE_COLS:
         raise ValueError(f"manifest angle_col {m['angle_col']!r} is not one of {ANGLE_COLS}")
     if m["angle_col"] != angle_col:
@@ -348,7 +376,10 @@ def check_manifest(m, frames, angle_col):
         sides = sorted(frames["side"].dropna().astype(str).unique())
         if sides != [m["side"]]:
             raise ValueError(f"calibration is for the {m['side']} arm, frames are {sides}")
-    overlap = sorted(set(m["source_blocks"]) & set(frames["block_id"].astype(str)))
+    evaluated = set(frames["block_id"].astype(str))
+    overlap = sorted(set(m["source_blocks"]) & evaluated)
+    if not overlap:                     # also under the export's block_id, if it differs
+        overlap = sorted(set(verify_sources(m, source)) & evaluated)
     if overlap:
         raise ValueError(f"calibration source blocks {overlap} are also being evaluated; "
                          "calibrate on separate clips")

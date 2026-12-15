@@ -22,10 +22,9 @@ def frames():
 def manifest(frames, tmp_path):
     sub = frames["subject_id"].iloc[0]
     calib = pd.read_parquet(os.path.join(FX, "mock_frames_slow.parquet"))   # a separate block
-    src = tmp_path / "calib.parquet"
-    calib.to_parquet(src)
+    src = _sidecars(tmp_path, calib, blocks=["slow"])       # tmp_path is the source folder
     return make_manifest(calib, "theta_v_deg", sub, frames["session_id"].iloc[0],
-                         source="mock slow block", source_blocks=["slow"], source_files=[src])
+                         source="mock slow block", source_blocks=["slow"], source_files=src)
 
 
 def test_values_are_exactly_calibrate(manifest):
@@ -37,33 +36,33 @@ def test_values_are_exactly_calibrate(manifest):
 def test_round_trip_and_check(manifest, frames, tmp_path):
     path = tmp_path / "m.json"
     save_manifest(manifest, path)
-    rest, rom, warnings = check_manifest(load_manifest(path), frames, "theta_v_deg")
+    rest, rom, warnings = check_manifest(load_manifest(path), frames, "theta_v_deg", tmp_path)
     assert (rest, rom) == (manifest["rest_ref"], manifest["rom_ref"]) and warnings == []
 
 
-def test_other_angle_is_rejected(manifest, frames):
+def test_other_angle_is_rejected(manifest, frames, tmp_path):
     with pytest.raises(ValueError, match="made on theta_v_deg, not theta_ht_deg"):
-        check_manifest(manifest, frames, "theta_ht_deg")
+        check_manifest(manifest, frames, "theta_ht_deg", tmp_path)
 
 
-def test_other_subject_is_rejected(manifest, frames):
+def test_other_subject_is_rejected(manifest, frames, tmp_path):
     with pytest.raises(ValueError, match="calibration is for subject"):
-        check_manifest({**manifest, "subject_id": "P999"}, frames, "theta_v_deg")
+        check_manifest({**manifest, "subject_id": "P999"}, frames, "theta_v_deg", tmp_path)
 
 
-def test_calibrating_on_an_evaluated_block_is_rejected(manifest, frames):
+def test_calibrating_on_an_evaluated_block_is_rejected(manifest, frames, tmp_path):
     with pytest.raises(ValueError, match="also being evaluated"):
-        check_manifest({**manifest, "source_blocks": ["normal"]}, frames, "theta_v_deg")
+        check_manifest({**manifest, "source_blocks": ["normal"]}, frames, "theta_v_deg", tmp_path)
 
 
 @pytest.mark.parametrize("rest, rom", [(np.nan, 80.0), (10.0, np.inf), (10.0, 0.0), (10.0, -5.0)])
-def test_unusable_values_are_rejected(manifest, frames, rest, rom):
+def test_unusable_values_are_rejected(manifest, frames, tmp_path, rest, rom):
     with pytest.raises(ValueError, match="not usable"):
-        check_manifest({**manifest, "rest_ref": rest, "rom_ref": rom}, frames, "theta_v_deg")
+        check_manifest({**manifest, "rest_ref": rest, "rom_ref": rom}, frames, "theta_v_deg", tmp_path)
 
 
-def test_other_session_only_warns(manifest, frames):
-    _, _, warnings = check_manifest({**manifest, "session_id": "s9"}, frames, "theta_v_deg")
+def test_other_session_only_warns(manifest, frames, tmp_path):
+    _, _, warnings = check_manifest({**manifest, "session_id": "s9"}, frames, "theta_v_deg", tmp_path)
     assert len(warnings) == 1 and "session" in warnings[0]
 
 
@@ -93,7 +92,7 @@ def test_unrecorded_session_is_null_and_warns(manifest, frames, tmp_path):
     save_manifest(m, path)
     back = load_manifest(path)
     assert back["session_id"] is None
-    _, _, warnings = check_manifest(back, frames, "theta_v_deg")
+    _, _, warnings = check_manifest(back, frames, "theta_v_deg", tmp_path)
     assert len(warnings) == 1 and "not recorded" in warnings[0] and "no session ID" in warnings[0]
 
 
@@ -230,11 +229,11 @@ def test_load_export_refuses_schema_1(frames, tmp_path):
         load_export(_export(tmp_path, frames, paths, schema=1))
 
 
-def test_manifest_side_refuses_the_other_arm(manifest, frames):
+def test_manifest_side_refuses_the_other_arm(manifest, frames, tmp_path):
     assert make_manifest.__defaults__[-1] is None and manifest["side"] is None
-    check_manifest(dict(manifest, side="right"), frames, "theta_v_deg")
+    check_manifest(dict(manifest, side="right"), frames, "theta_v_deg", tmp_path)
     with pytest.raises(ValueError, match="right arm, frames are \\['left'\\]"):
-        check_manifest(dict(manifest, side="right"), frames.assign(side="left"), "theta_v_deg")
+        check_manifest(dict(manifest, side="right"), frames.assign(side="left"), "theta_v_deg", tmp_path)
 
 
 def test_export_hash_accepts_line_ending_changes_only(frames, tmp_path):
@@ -265,21 +264,21 @@ def test_export_hash_accepts_line_ending_changes_only(frames, tmp_path):
         export_calib_reps(m, _export(other, frames, [edited / p.name for p in paths]))
 
 
-def test_manifest_reps_use_the_manifest_angle_and_references(manifest, frames):
+def test_manifest_reps_use_the_manifest_angle_and_references(manifest, frames, tmp_path):
     from neuroflow.segmentation.calib_manifest import manifest_reps
     from neuroflow.segmentation.features import rep_features
     from neuroflow.segmentation.segment import segment_reps
     v2 = frames.assign(angle_col="theta_v_deg")
-    reps, warnings = manifest_reps(manifest, v2)
+    reps, warnings = manifest_reps(manifest, v2, tmp_path)
     rest, rom = manifest["rest_ref"], manifest["rom_ref"]
     want = rep_features(v2, segment_reps(v2, rom, rest), rest, rom,
                         tilt_slope=manifest["tilt_slope"])
     pd.testing.assert_frame_equal(reps, want)
     assert warnings == []
     with pytest.raises(ValueError, match="measured theta_ht_deg, not theta_v_deg"):
-        manifest_reps(manifest, frames.assign(angle_col="theta_ht_deg"))
+        manifest_reps(manifest, frames.assign(angle_col="theta_ht_deg"), tmp_path)
     with pytest.raises(ValueError, match="also being evaluated"):
-        manifest_reps(dict(manifest, source_blocks=["normal"]), v2)
+        manifest_reps(dict(manifest, source_blocks=["normal"]), v2, tmp_path)
 
 
 def test_calib_reps_take_the_manifest_side(frames, tmp_path):
@@ -384,3 +383,107 @@ def test_calib_blocks_carry_the_sidecar_frame_numbers(frames, tmp_path):
     paths = _sidecars(tmp_path, frames)
     blocks = calib_blocks(_calib_manifest(paths), tmp_path)
     assert all(b["frame_idx"].tolist() == frames["frame_idx"].tolist() for b in blocks)
+
+
+# ---- PR #20 re-review (Adastra): the references are only used once their sources are verified ----
+
+def _bad_hash(m):
+    return dict(m, source_files=[dict(f, sha256="0" * 64, sha256_lf="1" * 64, sha256_crlf="2" * 64)
+                                 for f in m["source_files"]])
+
+
+@pytest.fixture(params=["sidecars", "export"])
+def verified(request, frames, tmp_path):
+    """(manifest, frames to evaluate, source folder) for both kinds of source."""
+    paths = _sidecars(tmp_path, frames)
+    source = tmp_path if request.param == "sidecars" else _export(tmp_path, frames, paths)
+    return (_calib_manifest(paths),
+            frames.assign(subject_id="P001", angle_col="theta_v_deg"), source)
+
+
+def _both(m, frames, source):
+    """check_manifest and manifest_reps must refuse alike."""
+    from neuroflow.segmentation.calib_manifest import manifest_reps
+    return (lambda: check_manifest(m, frames, "theta_v_deg", source),
+            lambda: manifest_reps(m, frames, source))
+
+
+def test_valid_sources_are_accepted(verified):
+    from neuroflow.segmentation.calib_manifest import manifest_reps
+    m, frames, source = verified
+    rest, rom, _ = check_manifest(m, frames, "theta_v_deg", source)
+    assert (rest, rom) == (m["rest_ref"], m["rom_ref"])
+    assert len(manifest_reps(m, frames, source)[0]) > 0
+
+
+def test_missing_or_empty_source_hashes_are_refused(verified):
+    m, frames, source = verified
+    for bad in (dict(m, source_files=[]), {k: v for k, v in m.items() if k != "source_files"},
+                dict(m, source_files=m["source_files"][1:]),               # one block unhashed
+                dict(m, source_files=[{"name": f["name"], "sha256": ""} for f in m["source_files"]])):
+        for call in _both(bad, frames, source):
+            with pytest.raises(ValueError, match="no sha256|no hash"):
+                call()
+    for call in _both(dict(m, source_blocks=[]), frames, source):
+        with pytest.raises(ValueError, match="names no source blocks"):
+            call()
+
+
+def test_mismatched_source_hashes_are_refused(verified):
+    """Nonempty hash strings are not enough: they must match the recordings."""
+    m, frames, source = verified
+    for call in _both(_bad_hash(m), frames, source):
+        with pytest.raises(ValueError, match="sha256 differs"):
+            call()
+
+
+def test_absent_sources_are_refused(verified, tmp_path):
+    m, frames, _ = verified
+    for call in _both(m, frames, None):
+        with pytest.raises(ValueError, match="sources are needed"):
+            call()
+    (tmp_path / "empty").mkdir()
+    for call in _both(m, frames, tmp_path / "empty"):
+        with pytest.raises(FileNotFoundError):
+            call()
+
+
+def test_changed_sidecar_is_refused_before_the_references_are_used(manifest, frames, tmp_path):
+    src = tmp_path / "slow.jsonl"
+    src.write_bytes(src.read_bytes() + b"\n")
+    for call in _both(manifest, frames.assign(angle_col="theta_v_deg"), tmp_path):
+        with pytest.raises(ValueError, match="sha256 differs"):
+            call()
+
+
+def test_source_clip_is_held_out_under_its_export_block_id(frames, tmp_path):
+    """The manifest may name a clip_id; evaluating the same clip by its block_id is refused."""
+    paths = _sidecars(tmp_path, frames, blocks=["complete_07"])
+    m, out = _calib_manifest(paths), _export(tmp_path, frames, paths)
+    for name in ("frames.parquet", "frame_provenance.parquet"):
+        pd.read_parquet(out / name).assign(block_id="b7").to_parquet(out / name, index=False)
+    exp = json.loads((out / "manifest.json").read_text())
+    exp["clips"][0]["block_id"] = "b7"
+    (out / "manifest.json").write_text(json.dumps(exp))
+    for call in _both(m, frames.assign(subject_id="P001", block_id="b7", angle_col="theta_v_deg"), out):
+        with pytest.raises(ValueError, match="\\['b7'\\] are also being evaluated"):
+            call()
+
+
+def test_s3_study_needs_and_checks_the_calibration_sources(manifest, frames, tmp_path, monkeypatch):
+    from neuroflow.segmentation import s3_study
+    fr, good, empty = tmp_path / "f.parquet", tmp_path / "good.json", tmp_path / "empty.json"
+    frames.to_parquet(fr)
+    save_manifest(manifest, good)
+    save_manifest(dict(manifest, source_files=[]), empty)
+
+    def run(calib, *more):
+        monkeypatch.setattr("sys.argv", ["s3_study", "--labels", str(tmp_path), "--frames", str(fr),
+                                         "--calib", str(calib), "--angle", "theta_v_deg", *more])
+        s3_study.main()
+    with pytest.raises(SystemExit):
+        run(good)                                                   # no --calib-source
+    with pytest.raises(ValueError, match="no sha256"):
+        run(empty, "--calib-source", str(tmp_path))
+    with pytest.raises(FileNotFoundError, match="labels"):          # sources pass; no labels here
+        run(good, "--calib-source", str(tmp_path))
