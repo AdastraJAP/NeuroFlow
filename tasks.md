@@ -397,3 +397,4 @@ Rep counts are right. Slow is about 1.9× normal, and rom_cap reaches about half
 | 2026-12-08 | V4 sidecars are read only as `theta_v_deg` and keep their own frame numbers (PR #20 review) |
 | 2026-12-16 | `rest_ref` / `rom_ref` are handed out only after every calibration source is checked against its real recording: `check_manifest` / `manifest_reps` take a `source` folder, `s3_study` takes `--calib-source` (PR #20 re-review) |
 | 2026-12-16 | Experiment 2 plan (draft): instructions never mention the head, because head movement is a tested cue; same arm height and tempo in all three ways of moving |
+| 2026-12-16 | The arm of a calibration comes from the recordings' own `arm`; the manifest's `side` must agree. Old sidecars without `arm` can't be calibrated together with new ones that have it (PR #20) |
