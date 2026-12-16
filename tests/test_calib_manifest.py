@@ -98,15 +98,16 @@ def test_unrecorded_session_is_null_and_warns(manifest, frames, tmp_path):
 
 # ---- calibration reps: recorded role kept, is_calib True (reps schema v2, #14 / PR #18) ----
 
-def _sidecars(tmp_path, frames, blocks=("complete_07", "complete_08")):
+def _sidecars(tmp_path, frames, blocks=("complete_07", "complete_08"), arm=None):
     """Write mock normal frames as V4 practice sidecars, one per block. Written as
     explicit LF bytes (as B's copies are), so the hashes are the same on every OS
-    (PR #20 review: write_text gives CRLF on Windows)."""
+    (PR #20 review: write_text gives CRLF on Windows). arm: the rows' recorded arm
+    (A5); None = an older sidecar without it."""
     paths = []
     for b in blocks:
         p = tmp_path / f"{b}.jsonl"
         rows = [{"frame": int(i), "timestamp_ms": t, "arm_elevation_deg": th,
-                 "shoulder_tilt_deg": 1.0, "usable": int(np.isfinite(th))}
+                 "shoulder_tilt_deg": 1.0, "usable": int(np.isfinite(th)), **({"arm": arm} if arm else {})}
                 for i, t, th in zip(frames["frame_idx"], frames["t_capture_ms"],
                                     frames["theta_v_deg"])]
         p.write_bytes("\n".join(json.dumps(r) for r in rows).encode())
@@ -230,7 +231,7 @@ def test_load_export_refuses_schema_1(frames, tmp_path):
 
 
 def test_manifest_side_refuses_the_other_arm(manifest, frames, tmp_path):
-    assert make_manifest.__defaults__[-1] is None and manifest["side"] is None
+    assert manifest["side"] == "right"                        # from the frames' own side
     check_manifest(dict(manifest, side="right"), frames, "theta_v_deg", tmp_path)
     with pytest.raises(ValueError, match="right arm, frames are \\['left'\\]"):
         check_manifest(dict(manifest, side="right"), frames.assign(side="left"), "theta_v_deg", tmp_path)
@@ -487,3 +488,62 @@ def test_s3_study_needs_and_checks_the_calibration_sources(manifest, frames, tmp
         run(empty, "--calib-source", str(tmp_path))
     with pytest.raises(FileNotFoundError, match="labels"):          # sources pass; no labels here
         run(good, "--calib-source", str(tmp_path))
+
+
+# ---- the recorded arm (A5, PR #7): left sidecars never calibrate the right arm ----
+
+def test_sidecar_arm_becomes_the_side(frames, tmp_path):
+    from neuroflow.segmentation.calib_manifest import calib_reps, read_sidecar
+    paths = _sidecars(tmp_path, frames, arm="left")
+    assert (read_sidecar(paths[0])["side"] == "left").all()
+    m = _calib_manifest(paths)
+    assert m["side"] == "left"
+    for man in (m, dict(m, side=None)):              # also if the manifest lacks it
+        reps, _ = calib_reps(man, tmp_path)
+        assert (reps["side"] == "left").all()
+
+
+def test_sidecar_with_an_unclear_arm_is_refused(tmp_path):
+    from neuroflow.segmentation.calib_manifest import read_sidecar
+    row = lambda f, **arm: {"frame": f, "timestamp_ms": 33 * f, "arm_elevation_deg": 20.0,  # noqa: E731
+                            "usable": 1, **arm}
+    for rows, why in (([row(0, arm="left"), row(1, arm="right")], "not the same"),
+                      ([row(0, arm="left"), row(1)], "not the same"),
+                      ([row(0, arm="both"), row(1, arm="both")], "must be left or right"),
+                      ([], "no frames")):
+        with pytest.raises(ValueError, match=why):
+            read_sidecar(_sidecar(tmp_path / "bad.jsonl", rows))
+
+
+def test_clips_of_different_arms_are_not_calibrated_together(frames, tmp_path):
+    left = _sidecars(tmp_path, frames, blocks=["l"], arm="left")
+    right = _sidecars(tmp_path, frames, blocks=["r"], arm="right")
+    old = _sidecars(tmp_path, frames, blocks=["o"])
+    for other in (right, old):
+        with pytest.raises(ValueError, match="not the same"):
+            practice_frames(left + other)
+
+
+def test_make_manifest_side_must_agree_with_the_recordings(frames, tmp_path):
+    f = practice_frames(_sidecars(tmp_path, frames, arm="left"))
+    with pytest.raises(ValueError, match="of the left arm, not right"):
+        make_manifest(f, "theta_v_deg", "P001", None, "x", ["a"], side="right")
+    old = practice_frames(_sidecars(tmp_path, frames))       # no arm recorded: side is needed
+    assert make_manifest(old, "theta_v_deg", "P001", None, "x", ["a"])["side"] is None
+    assert make_manifest(old, "theta_v_deg", "P001", None, "x", ["a"], side="right")["side"] == "right"
+
+
+@pytest.mark.parametrize("kind", ["sidecars", "export"])
+@pytest.mark.parametrize("side", [None, "right"])
+def test_left_recordings_are_refused_for_right_frames(frames, tmp_path, kind, side):
+    """Whatever the manifest says (no side, or the wrong one), the recordings decide."""
+    paths = _sidecars(tmp_path, frames, arm="left")
+    m = dict(_calib_manifest(paths), side=side)
+    source = tmp_path if kind == "sidecars" else _export(tmp_path, frames, paths, side="left")
+    right = frames.assign(subject_id="P001", side="right", angle_col="theta_v_deg")
+    for call in _both(m, right, source):
+        with pytest.raises(ValueError, match="left arm|side differs"):
+            call()
+    if side is None:                                          # the left arm itself is fine
+        for call in _both(m, right.assign(side="left"), source):
+            call()

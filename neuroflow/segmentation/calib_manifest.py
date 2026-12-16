@@ -15,8 +15,9 @@ references travel in a small JSON manifest instead:
      "tilt_slope": ...,                           optional: features.tilt_slope(), deg of
                                                   shoulder tilt per deg of elevation
                                                   (null if the block has no tilt data)
-     "side": "left" | "right"}                    optional: the calibrated arm (A5);
-                                                  missing/null on G1 (sidecars have no arm)
+     "side": "left" | "right"}                    the calibrated arm (A5): taken from the
+                                                  recordings, or given for old sidecars
+                                                  whose rows have no "arm"; else null
 
 check_manifest(m, frames, angle_col, source) is the only way B8 gets the numbers.
 source is the folder with the calibration recordings themselves (the sidecars, or
@@ -25,8 +26,8 @@ a frames v2 export). It raises when:
   - the subject differs from the frames' subject,
   - a source block is one of the blocks being evaluated (test clips stay held out),
   - the values are not finite or rom_ref <= 0,
-  - the manifest records a side and the frames are of the other arm (A5: each
-    arm has its own calibration),
+  - the manifest or its recordings are of one arm and the frames of the other
+    (A5: each arm has its own calibration),
   - a source block has no recorded hash, or its recording in source is missing or
     has another hash (verify_sources; PR #20 re-review).
 A different session only warns (and is reported): on G1 the calibration comes
@@ -92,10 +93,23 @@ V4_ANGLE_COL = "theta_v_deg"
 V4_ANGLE_DEFINITION = "shoulder_to_elbow_vs_downward_image_vertical"
 
 
+def _one_arm(arms, what):
+    """The single arm in arms (None where not recorded), or None if none is recorded.
+    Rows without an arm predate A5 and can't be mixed with rows that have one."""
+    arms = set(arms)
+    if not arms <= {None, "left", "right"}:
+        raise ValueError(f"{what}: arm must be left or right, got {sorted(map(str, arms))}")
+    if len(arms) > 1:
+        raise ValueError(f"{what}: the arm is not the same everywhere: {sorted(map(str, arms))}")
+    return arms.pop() if arms else None
+
+
 def read_sidecar(path, angle_col=V4_ANGLE_COL):
     """
     One V4 sidecar (one JSON object per frame): frame_idx, t_capture_ms, the
-    elevation angle and shoulder_tilt_deg. Frames marked not usable get NaN.
+    elevation angle, shoulder_tilt_deg and side. Frames marked not usable get NaN.
+    side is the rows' own "arm" (A5, PR #7), missing for older sidecars without it;
+    a sidecar with more than one arm, or an arm on only some rows, raises.
     frame_idx is the sidecar's own "frame" number, kept as recorded (never
     renumbered): every row needs one, as a whole number, strictly increasing.
     The angle is V4's arm_elevation_deg, so angle_col must be theta_v_deg; a row
@@ -105,6 +119,8 @@ def read_sidecar(path, angle_col=V4_ANGLE_COL):
         raise ValueError(f"V4 sidecars measure {V4_ANGLE_COL} ({V4_ANGLE_DEFINITION}); "
                          f"they can't be read as {angle_col!r}")
     rows = [json.loads(line) for line in open(path) if line.strip()]
+    if not rows:
+        raise ValueError(f"{path}: the sidecar has no frames")
     defs = sorted({str(r["angle_definition"]) for r in rows if r.get("angle_definition") is not None})
     if defs and defs != [V4_ANGLE_DEFINITION]:
         raise ValueError(f"{path}: angle_definition {defs}, expected {V4_ANGLE_DEFINITION}")
@@ -113,18 +129,21 @@ def read_sidecar(path, angle_col=V4_ANGLE_COL):
         raise ValueError(f"{path}: every row needs an integer 'frame' number")
     if any(b <= a for a, b in zip(frame, frame[1:])):
         raise ValueError(f"{path}: 'frame' numbers must be strictly increasing (repeated or out of order)")
+    arm = _one_arm([r.get("arm") for r in rows], path)
     ok = [bool(r.get("usable")) for r in rows]
     return pd.DataFrame({
         "frame_idx": np.asarray(frame, dtype="int64"),
         "t_capture_ms": [float(r["timestamp_ms"]) for r in rows],
         angle_col: [r["arm_elevation_deg"] if u else np.nan for r, u in zip(rows, ok)],
         TILT_COL: [r.get(TILT_COL, np.nan) if u else np.nan for r, u in zip(rows, ok)],
+        "side": pd.Series([arm] * len(rows), dtype=object),
     }).astype({angle_col: float, TILT_COL: float})
 
 
 def practice_frames(paths, angle_col=V4_ANGLE_COL):
     """Adastra's V4 practice sidecars joined into one calibration block
-    (t_capture_ms, the angle and shoulder_tilt_deg), with GAP_MS between clips.
+    (t_capture_ms, the angle, shoulder_tilt_deg and side), with GAP_MS between clips.
+    All clips must be of the same arm.
     Only for calibrate(): the joined table is not one source block, so it drops
     the clips' frame numbers rather than mix them."""
     parts, off = [], 0.0
@@ -133,6 +152,7 @@ def practice_frames(paths, angle_col=V4_ANGLE_COL):
         f["t_capture_ms"] += off
         parts.append(f)
         off = f["t_capture_ms"].max() + GAP_MS
+    _one_arm([f["side"].iloc[0] for f in parts], "calibration clips")
     return pd.concat(parts, ignore_index=True)
 
 
@@ -147,9 +167,9 @@ def calib_blocks(m, folder, condition="normal", level="unspecified", block_role=
     needs a recorded sha256 in the manifest that its bytes match exactly (B's own
     copy, see the hash policy); a missing or different hash raises, so the reps come
     from exactly the clips rest_ref / rom_ref were made on. frame_idx is the
-    sidecar's own frame number (read_sidecar). session_id is the manifest's (may be null);
-    side is the manifest's arm, missing if it records none (sidecar rows of
-    schema-3 recordings have no arm).
+    sidecar's own frame number (read_sidecar). session_id is the manifest's (may be null).
+    side is the arm the sidecar's rows record, which must be the manifest's; rows
+    without an arm (recorded before A5) take the manifest's, missing if it has none.
     """
     if block_role not in ("calib", "practice"):
         raise ValueError(f"calibration clips must be recorded as calib or practice, not {block_role!r}")
@@ -164,9 +184,13 @@ def calib_blocks(m, folder, condition="normal", level="unspecified", block_role=
         if _sha256(path) != want:
             raise ValueError(f"{path}: sha256 differs from the calibration manifest")
         f = read_sidecar(path, m["angle_col"])
+        arm, side = f["side"].iloc[0], m.get("side")
+        if arm and side and arm != side:
+            raise ValueError(f"{path}: recorded with the {arm} arm, the calibration manifest "
+                             f"says {side}")
         blocks.append(f.assign(subject_id=m["subject_id"], session_id=m["session_id"],
                                block_id=b, block_role=block_role, condition=condition,
-                               level=level, side=m.get("side") or np.nan))
+                               level=level, side=arm or side or np.nan))
     return blocks
 
 
@@ -282,8 +306,8 @@ def verify_sources(m, source):
       - a frames v2 export (it has a manifest.json): export_calib_blocks' checks, or
       - the folder with B's sidecars, <block>.jsonl: calib_blocks' checks.
     Every source block needs a recorded hash that matches its recording; anything
-    missing or different raises. Returns the block_ids of the verified blocks (in
-    an export they can differ from the names in source_blocks, which may be clip_ids).
+    missing or different raises. Returns the verified blocks' frames (in an export
+    their block_id can differ from source_blocks, which may name clip_ids).
     """
     if not source:
         raise ValueError("the calibration sources are needed to verify the manifest: give the "
@@ -291,10 +315,8 @@ def verify_sources(m, source):
     if not m["source_blocks"]:
         raise ValueError("the calibration manifest names no source blocks")
     if os.path.exists(os.path.join(source, "manifest.json")):
-        blocks = export_calib_blocks(m, *load_export(source))
-    else:
-        blocks = calib_blocks(m, source)
-    return [str(f["block_id"].iloc[0]) for f in blocks]
+        return export_calib_blocks(m, *load_export(source))
+    return calib_blocks(m, source)
 
 
 def manifest_reps(m, frames, source):
@@ -319,8 +341,15 @@ def make_manifest(frames, angle_col, subject_id, session_id, source, source_bloc
                   notes="", side=None):
     """Run calibrate() on a calibration block and record where the numbers came from.
     session_id None = the source has no session ID (recorded as null, never guessed).
-    side None = the arm is not recorded (G1 sidecars); else check_manifest refuses
-    frames of the other arm."""
+    The arm comes from the frames' own side; side is only needed when they record
+    none (G1 sidecars) and must agree when they do. check_manifest refuses frames of
+    the other arm."""
+    if "side" in frames.columns:
+        recorded = _one_arm([None if pd.isna(s) else s for s in frames["side"].unique()],
+                            "calibration frames")
+        if recorded and side and recorded != side:
+            raise ValueError(f"calibration frames are of the {recorded} arm, not {side}")
+        side = recorded or side
     rest, rom = calibrate(frames, angle_col=angle_col)
     slope = tilt_slope(frames, angle_col)
     return {
@@ -358,6 +387,24 @@ def load_manifest(path):
     return m
 
 
+def _check_side(calib_sides, frames):
+    """Raise if a recorded calibration arm is not the frames' arm."""
+    if "side" not in frames.columns:
+        return
+    sides = sorted(frames["side"].dropna().astype(str).unique())
+    for side in calib_sides:
+        if not pd.isna(side) and sides != [side]:
+            raise ValueError(f"calibration is for the {side} arm, frames are {sides}")
+
+
+def _check_held_out(blocks, frames):
+    """Raise if a calibration block is one of the blocks being evaluated."""
+    overlap = sorted(set(map(str, blocks)) & set(frames["block_id"].astype(str)))
+    if overlap:
+        raise ValueError(f"calibration source blocks {overlap} are also being evaluated; "
+                         "calibrate on separate clips")
+
+
 def check_manifest(m, frames, angle_col, source):
     """(rest_ref, rom_ref, warnings) if the manifest fits these frames and angle and its
     calibration recordings, in the folder source, match their hashes (verify_sources);
@@ -372,17 +419,13 @@ def check_manifest(m, frames, angle_col, source):
     subjects = sorted(frames["subject_id"].astype(str).unique())
     if subjects != [m["subject_id"]]:
         raise ValueError(f"calibration is for subject {m['subject_id']}, frames hold {subjects}")
-    if m.get("side") and "side" in frames.columns:
-        sides = sorted(frames["side"].dropna().astype(str).unique())
-        if sides != [m["side"]]:
-            raise ValueError(f"calibration is for the {m['side']} arm, frames are {sides}")
-    evaluated = set(frames["block_id"].astype(str))
-    overlap = sorted(set(m["source_blocks"]) & evaluated)
-    if not overlap:                     # also under the export's block_id, if it differs
-        overlap = sorted(set(verify_sources(m, source)) & evaluated)
-    if overlap:
-        raise ValueError(f"calibration source blocks {overlap} are also being evaluated; "
-                         "calibrate on separate clips")
+    _check_side([m.get("side")], frames)
+    _check_held_out(m["source_blocks"], frames)
+    # The recordings themselves: hashes, then their own arm and block_id, which the
+    # manifest may not record (no side) or may name differently (clip_id).
+    blocks = verify_sources(m, source)
+    _check_side([s for b in blocks for s in b["side"].unique()], frames)
+    _check_held_out([b["block_id"].iloc[0] for b in blocks], frames)
     warnings = []
     sessions = sorted(frames["session_id"].astype(str).unique())
     if m["session_id"] is None:
@@ -402,7 +445,8 @@ def main():
     g.add_argument("--no-session", action="store_true", help="the source has no session ID")
     p.add_argument("--note", default="", help="free text kept in the manifest (e.g. file provenance)")
     p.add_argument("--angle", default="theta_v_deg")
-    p.add_argument("--side", choices=("left", "right"), help="the calibrated arm, if known")
+    p.add_argument("--side", choices=("left", "right"),
+                   help="the calibrated arm, only for old sidecars whose rows record none")
     p.add_argument("--out", required=True)
     a = p.parse_args()
     blocks = [os.path.splitext(os.path.basename(f))[0] for f in a.jsonl]
