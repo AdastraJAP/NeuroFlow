@@ -54,13 +54,14 @@ Legend: ✅ done · 🟡 in progress / blocked on a decision · ⬜ not started
 
 ## Paper: Experiment 2 (professor's roadmap, 2026-12-14)
 
-Target: IEEE SMC 2027, full draft 2027-03-19 (planning dates). Suggested split, to agree with the team: Adastra Experiment 1 (accuracy on REHAB24-6), B Experiment 2 (trunk lean or shoulder hike), 7willA Experiment 3 (when to give no score).
+Target: IEEE SMC 2027, full draft 2027-03-19 (planning dates). Suggested split, to agree with the team: Adastra Experiment 1 (accuracy on REHAB24-6), B Experiment 2 (trunk lean or shoulder hike), 7willA Experiment 3 (when to give no score). Runs next to the pipeline work. Issue #22 (2026-12-16) asks Adastra to add the `experiments/` folder by PR and both teammates to agree on the leads.
 
 | Item | Status | Note |
 | --- | --- | --- |
-| Recording plan (one page) | 🟡 draft 1 | 2026-12-16: about 10 people, 3 ways of moving x 8 reps, separate calibration clip. Due 2026-12-27 |
-| Desk framing test + self-test of the three instructions | ⬜ | On ourselves only. Note camera-to-chest distance and screen tilt; two overlay screenshots (rest, top) |
-| Read the first three items of the reading list | ⬜ | RehabHub, Cóias et al. 2022, REHAB24-6 |
+| Recording plan (one page) | 🟡 draft 1 | 2026-12-16: about 10 people, 3 ways of moving x 8 reps, separate calibration clip. Open: two blind raters for the repetitions? a cue comparing the two shoulders' heights? Due 2026-12-27 |
+| Meeting with the professor | 🟡 confirmed | 2026-12-23, afternoon. Bring the self-test results, the recording plan and Pavlikov et al. 2026 |
+| Desk framing test + self-test of the three instructions | ⬜ | Planned 2026-12-19/20. On ourselves only. Note camera-to-chest distance and screen tilt; two overlay screenshots (rest, top) |
+| Reading list | 🟡 | Notes made 2026-12-16 on RehabHub, Cóias et al. 2022 and Pavlikov et al. 2026 (https://doi.org/10.3390/s26165054; seated abduction, trunk lean F1 0.92 using the hips, shoulder elevation F1 0.50–0.55). To do: own reading of the key sections, REHAB24-6 |
 | Per-rep cues: each shoulder's height, head and mid-shoulder shift, ear-shoulder gap | ⬜ | Change from rest / shoulder width at rest. Prepare by 2027-02-19 |
 | Recordings | ⬜ blocked | Planned 2027-02-22 to 03-05. **No classmates before the professor confirms ethics and consent.** Videos never go in this repo |
 | Analysis: tilt alone or tilt + cues, leave-one-person-out | ⬜ | Planned 2027-03-01 to 03-12 |
