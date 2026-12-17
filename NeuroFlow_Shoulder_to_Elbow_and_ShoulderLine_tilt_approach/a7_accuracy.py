@@ -343,6 +343,76 @@ def _annotations(path, selected):
     return reader_ids.pop(), angles
 
 
+def _verify_selected_pose(selected, root):
+    """Bind each selected value to its original, hash-checked capture row."""
+    counts, trial_sources, captures = {}, {}, {}
+    required = {"video", "metadata", "timestamps", "live_pose"}
+    for row in selected:
+        trial = row["trial_id"]
+        frame = _integer(row["frame_idx"], f"{trial} frame_idx")
+        counts[trial] = counts.get(trial, 0) + 1
+        if counts[trial] > len(FRACTIONS):
+            raise ValueError(f"{trial}: expected exactly three selected frames")
+        if set(row["source_paths"]) != required:
+            raise ValueError(f"{trial} frame {frame}: incomplete source recording identity")
+        source_paths = tuple(_relative_file(root, row["source_paths"][key], key)
+                             for key in ("video", "metadata", "timestamps", "live_pose"))
+        identity = (row["recording_id"], row["side"], source_paths)
+        if trial in trial_sources and trial_sources[trial] != identity:
+            raise ValueError(f"{trial} frame {frame}: source recording identity differs within trial")
+        trial_sources[trial] = identity
+        if source_paths not in captures:
+            metadata = json.loads(source_paths[1].read_text(encoding="utf-8"))
+            with source_paths[2].open(newline="", encoding="utf-8") as source:
+                stamps = list(csv.DictReader(source))
+            with source_paths[3].open(encoding="utf-8") as source:
+                poses = [json.loads(line) for line in source if line.strip()]
+            if (metadata.get("recording_schema_version") != 3
+                    or metadata.get("category") != "diagnostic"
+                    or metadata.get("angle_definition") != ANGLE_DEFINITION
+                    or metadata.get("timestamp_source") != "monotonic capture clock"
+                    or len(poses) != metadata.get("capture_frames")
+                    or len(stamps) != len(poses)):
+                raise ValueError(f"{trial} frame {frame}: original recording provenance differs")
+            by_frame = {}
+            for pose, stamp in zip(poses, stamps):
+                source_frame = _integer(pose.get("frame"), "pose frame")
+                source_time = _integer(pose.get("timestamp_ms"), "pose timestamp")
+                if (source_frame in by_frame
+                        or _integer(stamp.get("frame"), "CSV frame") != source_frame
+                        or _integer(stamp.get("timestamp_ms"), "CSV timestamp") != source_time):
+                    raise ValueError(f"{trial} frame {source_frame}: original pose/timestamp identity differs")
+                by_frame[source_frame] = pose
+            captures[source_paths] = metadata, by_frame
+        metadata, by_frame = captures[source_paths]
+        if (metadata.get("clip") != row["recording_id"]
+                or metadata.get("arm") != row["side"]
+                or metadata.get("resolution") != [row["width"], row["height"]]):
+            raise ValueError(f"{trial} frame {frame}: source recording identity differs")
+        pose = by_frame.get(frame)
+        if pose is None:
+            raise ValueError(f"{trial} frame {frame}: selected frame missing from original pose")
+        if pose.get("arm") != row["side"]:
+            raise ValueError(f"{trial} frame {frame}: anatomical side differs from original pose")
+        if row["timestamp_ms"] != pose.get("timestamp_ms"):
+            raise ValueError(f"{trial} frame {frame}: timestamp_ms differs from original pose")
+        usable = pose.get("usable")
+        angle = pose.get("arm_elevation_deg")
+        if (type(usable) is not int or usable not in (0, 1)
+                or bool(usable) != (angle is not None)
+                or (angle is not None and (type(angle) not in (int, float)
+                                           or not math.isfinite(angle)))):
+            raise ValueError(f"{trial} frame {frame}: original pose validity is invalid")
+        if type(row.get("tracking_valid")) is not bool or row["tracking_valid"] != bool(usable):
+            raise ValueError(f"{trial} frame {frame}: tracking_valid differs from original pose")
+        model = row.get("neuroflow_theta_v_deg")
+        if (model is not None and (type(model) not in (int, float) or not math.isfinite(model))
+                or model != angle):
+            raise ValueError(f"{trial} frame {frame}: neuroflow_theta_v_deg differs from original pose")
+    if any(count != len(FRACTIONS) for count in counts.values()):
+        raise ValueError("each trial must have exactly three selected frames")
+
+
 def analyze(selection_path, annotation_paths):
     """Trial-weighted metrics; missing readings remain in denominators."""
     data = json.loads(Path(selection_path).read_text(encoding="utf-8"))
@@ -363,16 +433,20 @@ def analyze(selection_path, annotation_paths):
                 checked[source] = _sha256(source)
             if checked[source] != row["source_sha256"][key]:
                 raise ValueError("original recording changed since preparation")
+    _verify_selected_pose(selected, root)
     readers = {}
+    normalized_reader_ids = set()
     for path in annotation_paths:
         reader, angles = _annotations(path, selected)
-        if reader in readers:
-            raise ValueError("duplicate reader_id")
+        normalized = reader.casefold()
+        if normalized in normalized_reader_ids:
+            raise ValueError(f"duplicate reader_id after case normalization: {reader}")
+        normalized_reader_ids.add(normalized)
         readers[reader] = angles
     if not readers:
         raise ValueError("at least one annotation file is required")
     if len(readers) > 2:
-        raise ValueError("pilot supports one or two blinded readers")
+        raise ValueError("pilot supports a maximum of two blinded readers")
     by_trial, frame_report, disagreement = {}, [], []
     reader_missing = {reader: 0 for reader in readers}
     for row in selected:
@@ -413,7 +487,7 @@ def analyze(selection_path, annotation_paths):
                        "rmse_deg": math.sqrt(statistics.mean(e * e for e in errors)) if errors else None})
     trial_errors = [trial["signed_error_deg"] for trial in trials if trial["signed_error_deg"] is not None]
     summary = {"study_id": data.get("study_id"), "reader_ids": sorted(readers),
-               "reference_reliability_complete": len(readers) >= 2,
+               "reference_reliability_complete": len(readers) >= 2 and bool(disagreement),
                "reader_missing_frames": reader_missing,
                "selected_frames": len(selected), "trials": len(trials),
                "analyzable_trials": len(trial_errors),

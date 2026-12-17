@@ -96,6 +96,13 @@ class A7PilotTests(unittest.TestCase):
                 writer.writerow(base)
         return path
 
+    def change_selection(self, change):
+        path = self.root / "prepared" / "selection.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        change(data["frames"])
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
     def test_reference_geometry_and_non_square_pixels(self):
         self.assertAlmostEqual(projected_angle(40, 20, 40, 50), 0)
         self.assertAlmostEqual(projected_angle(40, 50, 40, 20), 180)
@@ -216,6 +223,53 @@ class A7PilotTests(unittest.TestCase):
         self.assertIsNone(report["trials"][0]["signed_error_deg"])
         self.assertFalse(report["summary"]["reference_reliability_complete"])
 
+    def test_reliability_requires_a_usable_reader_pair(self):
+        prepared = prepare(self.manifest(self.fixture()), self.root / "prepared")
+        first = self.annotations(prepared, "reader_a")
+        second = self.annotations(prepared, "reader_b")
+        selection = self.root / "prepared" / "selection.json"
+        complete = analyze(selection, [first, second])["summary"]
+        self.assertTrue(complete["reference_reliability_complete"])
+        self.assertEqual(complete["reader_paired_frames"], 3)
+        self.assertEqual(complete["reader_mean_abs_disagreement_deg"], 0.0)
+        self.assertEqual(complete["reader_max_abs_disagreement_deg"], 0.0)
+        second = self.annotations(prepared, "reader_b",
+                                  missing={(row["trial_id"], row["frame_idx"]) for row in prepared})
+        unavailable = analyze(selection, [first, second])["summary"]
+        self.assertFalse(unavailable["reference_reliability_complete"])
+        self.assertEqual(unavailable["reader_paired_frames"], 0)
+        self.assertIsNone(unavailable["reader_mean_abs_disagreement_deg"])
+
+    def test_reliability_requires_overlapping_usable_frames(self):
+        prepared = prepare(self.manifest(self.fixture()), self.root / "prepared")
+        keys = [(row["trial_id"], row["frame_idx"]) for row in prepared]
+        first = self.annotations(prepared, "reader_a", missing=set(keys[1:]))
+        second = self.annotations(prepared, "reader_b", missing={keys[0]})
+        report = analyze(self.root / "prepared" / "selection.json", [first, second])
+        self.assertEqual(report["summary"]["reader_paired_frames"], 0)
+        self.assertFalse(report["summary"]["reference_reliability_complete"])
+
+    def test_case_variant_reader_ids_are_not_independent(self):
+        prepared = prepare(self.manifest(self.fixture()), self.root / "prepared")
+        first = self.annotations(prepared, "Reader_A")
+        second = self.annotations(prepared, "reader_a")
+        with self.assertRaisesRegex(ValueError, "duplicate reader_id after case normalization"):
+            analyze(self.root / "prepared" / "selection.json", [first, second])
+
+    def test_whitespace_variant_reader_ids_are_not_independent(self):
+        prepared = prepare(self.manifest(self.fixture()), self.root / "prepared")
+        first = self.annotations(prepared, "reader_a")
+        second = self.annotations(prepared, " reader_a ")
+        with self.assertRaisesRegex(ValueError, "duplicate reader_id after case normalization"):
+            analyze(self.root / "prepared" / "selection.json", [first, second])
+
+    def test_three_distinct_readers_are_rejected(self):
+        prepared = prepare(self.manifest(self.fixture()), self.root / "prepared")
+        paths = [self.annotations(prepared, reader) for reader in
+                 ("reader_a", "reader_b", "reader_c")]
+        with self.assertRaisesRegex(ValueError, "maximum of two blinded readers"):
+            analyze(self.root / "prepared" / "selection.json", paths)
+
     def test_alignment_and_provenance_fail_before_output(self):
         trial = self.fixture()
         path = self.manifest(trial)
@@ -273,6 +327,67 @@ class A7PilotTests(unittest.TestCase):
         source = self.root / trial["metadata"]
         source.write_text(source.read_text() + " ")
         with self.assertRaisesRegex(ValueError, "original recording changed"):
+            analyze(selection, [annotation])
+
+    def test_selected_values_reconcile_with_original_pose(self):
+        prepared = prepare(self.manifest(self.fixture()), self.root / "prepared")
+        annotation = self.annotations(prepared, "reader_a")
+        result = analyze(self.root / "prepared" / "selection.json", [annotation])
+        self.assertEqual(result["summary"]["selected_frames"], 3)
+        self.assertEqual(result["summary"]["mae_deg"], 45.0)
+        self.assertFalse(result["summary"]["reference_reliability_complete"])
+
+    def test_tampered_selected_angle_is_rejected(self):
+        prepared = prepare(self.manifest(self.fixture()), self.root / "prepared")
+        annotation = self.annotations(prepared, "reader_a")
+        selection = self.change_selection(lambda rows: rows[0].update(neuroflow_theta_v_deg=90.0))
+        with self.assertRaisesRegex(ValueError, "hold1 frame .*neuroflow_theta_v_deg differs"):
+            analyze(selection, [annotation])
+
+    def test_tampered_selected_validity_is_rejected(self):
+        prepared = prepare(self.manifest(self.fixture()), self.root / "prepared")
+        annotation = self.annotations(prepared, "reader_a")
+        selection = self.change_selection(lambda rows: rows[0].update(tracking_valid=False))
+        with self.assertRaisesRegex(ValueError, "hold1 frame .*tracking_valid differs"):
+            analyze(selection, [annotation])
+
+    def test_missing_selected_frame_is_rejected(self):
+        prepared = prepare(self.manifest(self.fixture()), self.root / "prepared")
+        annotation = self.annotations(prepared, "reader_a")
+        selection = self.change_selection(lambda rows: rows.pop())
+        with self.assertRaisesRegex(ValueError, "exactly three selected frames"):
+            analyze(selection, [annotation])
+
+    def test_empty_selection_is_rejected(self):
+        prepare(self.manifest(self.fixture()), self.root / "prepared")
+        selection = self.change_selection(lambda rows: rows.clear())
+        with self.assertRaisesRegex(ValueError, "invalid selected frame identities"):
+            analyze(selection, [])
+
+    def test_wrong_selected_timestamp_is_rejected(self):
+        prepared = prepare(self.manifest(self.fixture()), self.root / "prepared")
+        annotation = self.annotations(prepared, "reader_a")
+        selection = self.change_selection(lambda rows: rows[0].update(timestamp_ms=999))
+        with self.assertRaisesRegex(ValueError, "hold1 frame .*timestamp_ms differs"):
+            analyze(selection, [annotation])
+
+    def test_duplicate_selected_frame_is_rejected(self):
+        prepared = prepare(self.manifest(self.fixture()), self.root / "prepared")
+        annotation = self.annotations(prepared, "reader_a")
+        selection = self.change_selection(lambda rows: rows.__setitem__(1, rows[0].copy()))
+        with self.assertRaisesRegex(ValueError, "invalid selected frame identities"):
+            analyze(selection, [annotation])
+
+    def test_frame_index_cannot_cross_recording_identity(self):
+        first = self.fixture("first")
+        second = self.fixture("second")
+        prepared = prepare(self.manifest(first, second), self.root / "prepared")
+        annotation = self.annotations(prepared, "reader_a")
+        def redirect(rows):
+            rows[0]["source_paths"] = rows[3]["source_paths"]
+            rows[0]["source_sha256"] = rows[3]["source_sha256"]
+        selection = self.change_selection(redirect)
+        with self.assertRaisesRegex(ValueError, "first frame .*source recording identity differs"):
             analyze(selection, [annotation])
 
     def test_external_source_root_and_missing_annotation_row(self):
