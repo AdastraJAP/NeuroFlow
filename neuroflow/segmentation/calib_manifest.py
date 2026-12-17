@@ -17,7 +17,8 @@ references travel in a small JSON manifest instead:
                                                   (null if the block has no tilt data)
      "side": "left" | "right"}                    the calibrated arm (A5): taken from the
                                                   recordings, or given for old sidecars
-                                                  whose rows have no "arm"; else null
+                                                  whose rows have no "arm"; null if neither
+                                                  says it, and then the sidecars are refused
 
 check_manifest(m, frames, angle_col, source) is the only way B8 gets the numbers.
 source is the folder with the calibration recordings themselves (the sidecars, or
@@ -169,7 +170,8 @@ def calib_blocks(m, folder, condition="normal", level="unspecified", block_role=
     from exactly the clips rest_ref / rom_ref were made on. frame_idx is the
     sidecar's own frame number (read_sidecar). session_id is the manifest's (may be null).
     side is the arm the sidecar's rows record, which must be the manifest's; rows
-    without an arm (recorded before A5) take the manifest's, missing if it has none.
+    without an arm (recorded before A5) take the manifest's, which must then be left
+    or right: an unknown arm is never accepted (PR #20 review).
     """
     if block_role not in ("calib", "practice"):
         raise ValueError(f"calibration clips must be recorded as calib or practice, not {block_role!r}")
@@ -188,9 +190,12 @@ def calib_blocks(m, folder, condition="normal", level="unspecified", block_role=
         if arm and side and arm != side:
             raise ValueError(f"{path}: recorded with the {arm} arm, the calibration manifest "
                              f"says {side}")
+        if not arm and side not in ("left", "right"):
+            raise ValueError(f"{path}: the recording has no arm and the calibration manifest's side "
+                             f"is {side!r}; it must say left or right")
         blocks.append(f.assign(subject_id=m["subject_id"], session_id=m["session_id"],
                                block_id=b, block_role=block_role, condition=condition,
-                               level=level, side=arm or side or np.nan))
+                               level=level, side=arm or side))
     return blocks
 
 
@@ -249,7 +254,8 @@ def export_calib_blocks(m, frames, export):
     stays practice); the reps get is_calib = True because the calibration
     manifest names them. A test clip is never accepted as calibration. Subject,
     session, side, condition and level come from the frames and must agree with
-    the manifest where it records them; the angle must be the manifest's.
+    the manifest where it records them; the angle must be the manifest's. The
+    frames must say left or right: an unknown arm is never accepted.
     """
     hashes = {}
     for f in m.get("source_files", []):
@@ -286,7 +292,11 @@ def export_calib_blocks(m, frames, export):
         if m["session_id"] is not None and list(sessions) != [m["session_id"]]:
             raise ValueError(f"calibration block {b}: session {list(sessions)}, "
                              f"manifest says {m['session_id']}")
-        if m.get("side") and sorted(f["side"].astype(str).unique()) != [m["side"]]:
+        sides = sorted(f["side"].astype(str).unique())
+        if sides not in (["left"], ["right"]):
+            raise ValueError(f"calibration block {b}: the exported frames' side is {sides}; "
+                             "it must be left or right")
+        if m.get("side") and sides != [m["side"]]:
             raise ValueError(f"calibration block {b}: side differs from the manifest's {m['side']}")
         blocks.append(f.sort_values("frame_idx"))
     return blocks

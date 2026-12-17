@@ -115,22 +115,23 @@ def _sidecars(tmp_path, frames, blocks=("complete_07", "complete_08"), arm=None)
     return paths
 
 
-def _calib_manifest(paths, session=None):
+def _calib_manifest(paths, session=None, side=None):
     from neuroflow.segmentation.calib_manifest import practice_frames
     blocks = [os.path.splitext(os.path.basename(p))[0] for p in paths]
     return make_manifest(practice_frames(paths), "theta_v_deg", "P001", session,
-                         source="practice sidecars", source_blocks=blocks, source_files=paths)
+                         source="practice sidecars", source_blocks=blocks, source_files=paths,
+                         side=side)
 
 
 def test_calib_reps_carry_role_and_manifest_references(frames, tmp_path):
     from neuroflow.segmentation.calib_manifest import calib_reps
     paths = _sidecars(tmp_path, frames)
-    m = _calib_manifest(paths)
+    m = _calib_manifest(paths, side="right")
     reps, blocks = calib_reps(m, tmp_path)
     assert len(blocks) == 2 and len(reps) > 0
     assert (reps["block_role"] == "practice").all() and reps["is_calib"].all()
     assert (reps["angle_col"] == "theta_v_deg").all()
-    assert reps["session_id"].isna().all() and reps["side"].isna().all()
+    assert reps["session_id"].isna().all() and (reps["side"] == "right").all()
     assert set(reps["block_id"]) == {"complete_07", "complete_08"}
     assert reps["rep_id"].is_unique and reps["rep_id"].str.startswith("P001_NA_").all()
     assert reps["duration_s"].notna().any()
@@ -183,7 +184,7 @@ def _export(tmp_path, frames, paths, role="practice", side="right", schema=2):
 def test_export_calib_reps_match_sidecar_reps(frames, tmp_path):
     from neuroflow.segmentation.calib_manifest import calib_reps, export_calib_reps, load_export
     paths = _sidecars(tmp_path, frames)
-    m = _calib_manifest(paths)
+    m = _calib_manifest(paths, side="right")
     out = _export(tmp_path, frames, paths)
     reps, blocks = export_calib_reps(m, out)
     old, _ = calib_reps(m, tmp_path)
@@ -382,7 +383,7 @@ def test_sidecar_frame_numbers_are_kept_and_checked(tmp_path):
 def test_calib_blocks_carry_the_sidecar_frame_numbers(frames, tmp_path):
     from neuroflow.segmentation.calib_manifest import calib_blocks
     paths = _sidecars(tmp_path, frames)
-    blocks = calib_blocks(_calib_manifest(paths), tmp_path)
+    blocks = calib_blocks(_calib_manifest(paths, side="right"), tmp_path)
     assert all(b["frame_idx"].tolist() == frames["frame_idx"].tolist() for b in blocks)
 
 
@@ -398,7 +399,7 @@ def verified(request, frames, tmp_path):
     """(manifest, frames to evaluate, source folder) for both kinds of source."""
     paths = _sidecars(tmp_path, frames)
     source = tmp_path if request.param == "sidecars" else _export(tmp_path, frames, paths)
-    return (_calib_manifest(paths),
+    return (_calib_manifest(paths, side="right"),
             frames.assign(subject_id="P001", angle_col="theta_v_deg"), source)
 
 
@@ -547,3 +548,42 @@ def test_left_recordings_are_refused_for_right_frames(frames, tmp_path, kind, si
     if side is None:                                          # the left arm itself is fine
         for call in _both(m, right.assign(side="left"), source):
             call()
+
+
+@pytest.mark.parametrize("side", [None, "", "Right", "r"])
+def test_sidecar_without_an_arm_needs_a_valid_manifest_side(frames, tmp_path, side):
+    """PR #20 review: an unidentified arm is refused for both arms, never accepted for either."""
+    from neuroflow.segmentation.calib_manifest import calib_reps
+    m = dict(_calib_manifest(_sidecars(tmp_path, frames)), side=side)
+    with pytest.raises(ValueError, match="must say left or right"):
+        calib_reps(m, tmp_path)
+    for arm in ("left", "right"):
+        f = frames.assign(subject_id="P001", side=arm, angle_col="theta_v_deg")
+        for call in _both(m, f, tmp_path):
+            with pytest.raises(ValueError, match="must say left or right|calibration is for"):
+                call()
+
+
+@pytest.mark.parametrize("side, other", [("right", "left"), ("left", "right")])
+def test_sidecar_without_an_arm_takes_the_manifest_side(frames, tmp_path, side, other):
+    """The G1 case: old sidecars, the arm stated in the manifest. Only that arm is accepted."""
+    m = _calib_manifest(_sidecars(tmp_path, frames), side=side)
+    f = frames.assign(subject_id="P001", angle_col="theta_v_deg")
+    for call in _both(m, f.assign(side=side), tmp_path):
+        call()
+    for call in _both(m, f.assign(side=other), tmp_path):
+        with pytest.raises(ValueError, match=f"calibration is for the {side} arm"):
+            call()
+
+
+@pytest.mark.parametrize("side", [None, "right"])
+def test_export_without_a_side_is_refused(frames, tmp_path, side):
+    """The same rule for a frames v2 export, whatever the manifest says."""
+    paths = _sidecars(tmp_path, frames)
+    m = _calib_manifest(paths, side=side)
+    out = _export(tmp_path, frames, paths, side=None)
+    for arm in ("left", "right"):
+        f = frames.assign(subject_id="P001", side=arm, angle_col="theta_v_deg")
+        for call in _both(m, f, out):
+            with pytest.raises(ValueError, match="must be left or right|calibration is for"):
+                call()
