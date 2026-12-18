@@ -113,8 +113,10 @@ def fit_template(curves, train_reps, method="dba", band_frac=BAND_FRAC):
     """
     Template from the NORMAL reps of train_reps that have a curve.
     Pass the fold's training subjects only. method: "dba" (B5 default) or "mean".
+    The curves and train_reps must record the same angle (check_angles, as in
+    add_dtw_dist; PR #20 review), so a template is never built across angles.
     """
-    curves_angle(curves)
+    check_angles(curves, train_reps)
     ids = train_reps.loc[train_reps["condition"] == "normal", "rep_id"]
     R = curves.reindex(ids)[CURVE_COLUMNS].dropna().to_numpy()
     if len(R) == 0:
@@ -130,6 +132,11 @@ def dtw_dist(curves, template, band_frac=BAND_FRAC):
     """Banded DTW distance of every curve to the template (Series by rep_id)."""
     d = [dtw_distance(x, template, band_frac) for x in curves[CURVE_COLUMNS].to_numpy()]
     return pd.Series(d, index=curves.index, name="dtw_dist", dtype=float)
+
+
+# 7willA's names from issue #14, same functions.
+build_template = fit_template
+dtw_to_template = dtw_dist
 
 
 def add_dtw_dist(reps, curves, train_reps, method="dba", band_frac=BAND_FRAC):

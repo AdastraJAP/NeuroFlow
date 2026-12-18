@@ -140,7 +140,8 @@ def test_rep_columns_match_7willA_contract():
     sys.path.insert(0, FX)
     from make_mock_reps import REP_COLUMNS as C_COLUMNS
     from neuroflow.segmentation.segment import REP_COLUMNS
-    ours = [c for c in REP_COLUMNS if c != "angle_col"]      # angle_col: proposed in PR #3
+    # 7willA's mock is still schema v1: leave out the v2 additions (issue #14)
+    ours = [c for c in REP_COLUMNS if c not in ("angle_col", "block_role", "is_calib")]
     assert set(ours) <= set(C_COLUMNS)
     assert ours == [c for c in C_COLUMNS if c in ours]        # same relative order
 
@@ -148,9 +149,52 @@ def test_rep_columns_match_7willA_contract():
 def test_reps_carry_block_side_and_version():
     frames, _, rest, rom = _load("normal")
     reps = segment_reps(frames, rom, rest)
-    assert (reps["schema_version"] == 1).all()
+    assert (reps["schema_version"] == 2).all()
     assert (reps["block_id"] == "normal").all() and (reps["side"] == "right").all()
     assert reps["rep_id"].str.startswith("mock01_s1_normal_").all()
+
+
+# ---- reps schema v2: block_role (issue #14) ----
+
+def test_block_role_copied_from_frames():
+    frames, _, rest, rom = _load("normal")
+    for role in ("calib", "practice", "test"):
+        reps = segment_reps(frames.assign(block_role=role), rom, rest)
+        assert len(reps) > 0 and (reps["block_role"] == role).all()
+        assert reps["is_calib"].dtype == "boolean" and (reps["is_calib"] == (role == "calib")).all()
+    assert (segment_fixed(frames.assign(block_role="test"))["block_role"] == "test").all()
+
+
+def test_v1_frames_without_block_role_give_missing_role(tmp_path):
+    frames, _, rest, rom = _load("normal")
+    assert "block_role" not in frames.columns              # the mocks are frames v1
+    reps = segment_reps(frames, rom, rest)
+    assert list(reps.columns) == REP_COLUMNS
+    assert len(reps) > 0 and reps["block_role"].isna().all()   # unknown, never guessed
+    assert reps["is_calib"].isna().all()                      # the scorer's v1 rule decides
+    path = tmp_path / "reps.parquet"
+    reps.to_parquet(path)
+    assert pd.read_parquet(path)["block_role"].isna().all()
+
+
+@pytest.mark.parametrize("bad", ["calibration", "Calib", "", None])
+def test_invalid_block_role_rejected(bad):
+    frames, _, rest, rom = _load("normal")
+    with pytest.raises(ValueError, match="block_role must be one of"):
+        segment_reps(frames.assign(block_role=bad), rom, rest)
+
+
+def test_mixed_block_roles_in_one_block_rejected():
+    frames, _, rest, rom = _load("normal")
+    roles = np.where(np.arange(len(frames)) < len(frames) // 2, "calib", "test")
+    with pytest.raises(ValueError, match="one block_role"):
+        segment_reps(frames.assign(block_role=roles), rom, rest)
+
+
+def test_null_session_id_is_kept():
+    frames, _, rest, rom = _load("normal")
+    reps = segment_reps(frames.assign(session_id=None, block_role="calib"), rom, rest)
+    assert len(reps) > 0 and reps["session_id"].isna().all()
 
 
 # ---- zero reps keep their angle (Adastra, PR #3 review) ----
@@ -391,3 +435,65 @@ def test_calibration_with_too_few_measured_reps_raises_and_says_why():
     f.loc[t > keep_until, "theta_ht_deg"] = np.nan
     with pytest.raises(ValueError, match=f"needs {CALIB_MIN_REPS}"):
         calibrate(f)
+
+
+# ---- frames schema v2 (PR #18): the frames' angle_col tag picks the angle ----
+
+def _tagged(frames, tag="theta_v_deg"):
+    return _v4_like(frames).assign(angle_col=tag)
+
+
+def test_frames_angle_tag_is_used_without_an_argument():
+    frames, truth, _, _ = _load("normal")
+    rest, rom = CALIB_V
+    reps = segment_reps(_tagged(frames), rom, rest)            # no angle_col passed
+    ok, n, _ = validate(frames, truth, reps=reps)
+    assert ok and n == len(truth)
+    assert (reps["angle_col"] == "theta_v_deg").all()
+    assert calibrate(_tagged(frames)) == calibrate(_v4_like(frames), angle_col="theta_v_deg")
+
+
+def test_frames_angle_tag_refuses_another_angle():
+    frames, _, _, _ = _load("normal")
+    rest, rom = CALIB_V
+    with pytest.raises(ValueError, match="measured theta_v_deg, not theta_ht_deg"):
+        segment_reps(_tagged(frames), rom, rest, angle_col="theta_ht_deg")
+    with pytest.raises(ValueError, match="measured"):
+        calibrate(_tagged(frames), angle_col="theta_ht_deg")
+
+
+def test_frames_angle_tag_must_be_complete_and_constant():
+    frames, _, _, _ = _load("normal")
+    rest, rom = CALIB_V
+    mixed = _tagged(frames)
+    mixed.loc[mixed.index[:10], "angle_col"] = "theta_ht_deg"
+    with pytest.raises(ValueError, match="one angle_col"):
+        segment_reps(mixed, rom, rest)
+    holes = _tagged(frames).astype({"angle_col": object})
+    holes.loc[holes.index[:3], "angle_col"] = None
+    with pytest.raises(ValueError, match="3 frames without angle_col"):
+        segment_reps(holes, rom, rest)
+
+
+def test_rep_features_refuse_frames_tagged_with_another_angle():
+    from neuroflow.segmentation.features import rep_features
+    frames, _, _, _ = _load("normal")
+    rest, rom = CALIB_V
+    reps = segment_reps(_v4_like(frames), rom, rest, angle_col="theta_v_deg")
+    with pytest.raises(ValueError, match="measured theta_ht_deg"):
+        rep_features(frames.assign(angle_col="theta_ht_deg"), reps, rest, rom)
+
+
+# ---- capture times must be finite and distinct (PR #15 review, direct consumers) ----
+
+@pytest.mark.parametrize("bad, msg", [(np.nan, "non-finite"), (np.inf, "non-finite"),
+                                      ("dup", "repeat the previous")])
+def test_bad_capture_times_raise(bad, msg):
+    frames, _, _, _ = _load("normal")
+    rest, rom = CALIB_V
+    f = frames.astype({"t_capture_ms": float})
+    f.loc[f.index[100], "t_capture_ms"] = f["t_capture_ms"].iloc[99] if bad == "dup" else bad
+    for call in (lambda: segment_reps(f, rom, rest, angle_col="theta_v_deg"),
+                 lambda: calibrate(f, angle_col="theta_v_deg")):
+        with pytest.raises(ValueError, match=msg):
+            call()
