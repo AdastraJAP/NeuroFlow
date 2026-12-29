@@ -23,9 +23,11 @@ sources; report sensitivity if results sit near it.
 Run (from the repo root):
     python -m neuroflow.segmentation.s3_study                  # mocks vs truth
     python -m neuroflow.segmentation.s3_study --labels DIR --frames frames.parquet \
-           --calib calibration_manifest.json --angle theta_v_deg
+           --calib calibration_manifest.json --calib-source DIR --angle theta_v_deg
                                    # real clips: DIR/<block_id>_labels.csv; rest/rom come
-                                   # only from a checked manifest (calib_manifest.py)
+                                   # only from a checked manifest (calib_manifest.py);
+                                   # --calib-source: the calibration sidecars or v2
+                                   # export, checked against the manifest's hashes
 """
 
 import argparse
@@ -237,6 +239,8 @@ def main():
     p.add_argument("--labels", help="folder with <block_id>_labels.csv from the B9 tool")
     p.add_argument("--frames", help="frames.parquet of the labelled clips")
     p.add_argument("--calib", help="calibration manifest (calib_manifest.py) for the real clips")
+    p.add_argument("--calib-source", help="folder with the manifest's calibration recordings "
+                   "(sidecars, or a frames v2 export); their hashes are checked")
     p.add_argument("--angle", default="theta_ht_deg")
     p.add_argument("--allow-missing", action="store_true",
                    help="leave out blocks without a labels file (listed) instead of stopping")
@@ -247,11 +251,11 @@ def main():
 
     if a.labels:
         from neuroflow.segmentation.calib_manifest import check_manifest, load_manifest
-        if not (a.frames and a.calib):
-            p.error("--labels needs --frames and --calib")
+        if not (a.frames and a.calib and a.calib_source):
+            p.error("--labels needs --frames, --calib and --calib-source")
         frames = pd.read_parquet(a.frames)
         m = load_manifest(a.calib)
-        rest, rom, warnings = check_manifest(m, frames, a.angle)
+        rest, rom, warnings = check_manifest(m, frames, a.angle, a.calib_source)
         print(f"S3 study on real clips ({a.angle}, IoU >= {MATCH_IOU})")
         print(f"calibration: rest {rest:.3f}, rom {rom:.3f} deg from {m['source_blocks']} "
               f"(subject {m['subject_id']}, session {m['session_id']}, {a.calib})")
